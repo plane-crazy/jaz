@@ -24,19 +24,70 @@ scripts** with a model and keeping them honest with tests:
 > security sandbox**: the code runs as you and can read your files and use the network.
 > Review what it writes, or run forge inside a container or VM.
 
-## How it uses JAZ
+## Modes: `agent`, `direct`, `auto`
 
-Each model step is a single `jaz.invoke`. The spec, the previous `Candidate` and the
-`RunReport` are keyword inputs (the agent sees their `str()` and can read their fields in
-its REPL), `ReturnType(str)` / `ReturnType(Candidate)` fixes what comes back, and the
-values shared by every step — `constraints`, plus the optional `run_checks` tool — are
-bound with `jaz.scope`, so any sub-invoke the agent starts inherits them. A single
-`BudgetPool` covers the whole run (cost in USD and/or LLM calls), and `IterationLimit`
-caps the turns of each step. The loop around the invokes is plain Python.
+Every model step produces **one file's source as a plain string** (a script, or a pytest
+module). There are two ways to get it, picked with `--mode` / `mode=`:
 
-Any configured backend works: `jaz.configure(llm=...)`, a surrounding
-`jaz.ConfigOverride`, or `llm=` on the call. Hooks such as `PrintLogger` or
-`TrajectoryDirectoryRecorder` apply as usual when opened around the call with `with`.
+- **`agent`**: each step is a single `jaz.invoke`. The spec, the previous script/tests and the
+  `RunReport` are keyword inputs (the agent sees their `str()`), `ReturnType(str)` fixes what
+  comes back, the values every step shares (`constraints`, plus the optional `run_checks`
+  tool) are bound with `jaz.scope`, and `BudgetPool` / `IterationLimit` cap spend and turns.
+  This suits strong hosted models.
+- **`direct`**: each step is one plain chat completion that asks for the file in a single
+  fenced `` ```python `` block, which is then extracted (see below). There is no REPL, so
+  nothing can go wrong in it; this is what small and local models (llama-3.1-8B, qwen2.5-coder
+  via Ollama / LM Studio / vLLM) need.
+- **`auto`** (the default): `direct` when the backend looks local, `agent` otherwise. "Looks
+  local" means a custom `--api-base`/`api_base`/`base_url`, a LiteLLM `ollama/...`,
+  `ollama_chat/...`, `lm_studio/...`, `hosted_vllm/...`, `vllm/...` or `llamafile/...` route, or
+  the SGLang backend. And in `auto`, if the agent REPL itself fails a step (the model raises,
+  never returns, trips on a forbidden builtin), the run switches to `direct` for the rest of
+  the run and says so.
+
+**Why `auto` and not plain `agent`:** the agent REPL is a restricted sandbox (no imports, no
+`compile`/`exec`/`eval`) and expects the model to follow a code-only protocol. Strong models do;
+small ones don't, and a failed agent round on a slow local model costs minutes. A plain chat
+completion with a fenced block is the format every chat model already knows. `agent` stays the
+default for hosted models because it makes the model's output typed (`ReturnType(str)`) and
+gives you JAZ's hooks, tracing and budgets for free.
+
+### What the agent steps tell the model
+
+Every agent step is told to return the file on its **first turn** in a raw string
+(`source = r'''...'''` then `return source`), and **not** to `import`, call
+`compile`/`exec`/`eval`, run or test anything in the REPL (the forge runs all checks itself), or
+`raise`. A raw string matters: a regex such as `\w` or a `\n` in the generated code would
+otherwise be corrupted or raise `SyntaxWarning`.
+
+When a small model does it anyway, forge coaches it instead of letting it spiral:
+
+- `ImportError ... forbidden in the REPL`, `NameError: name 'compile' is not defined` and the
+  like get a one-line corrective instruction appended to the REPL feedback ("imports are not
+  available; put the whole file in a raw string and `return source` now").
+- A bare `raise Exception("Cannot import modules in the REPL")` (the model giving up) is turned
+  back into a turn, twice per step, with "do not `raise`; return your best attempt".
+- A step that dies anyway tells the next attempt why (`previous_attempt_problem`).
+- `SyntaxWarning`s that model-written REPL code triggers are captured into
+  `result.repl_warnings` instead of printed on your terminal.
+- The per-step turn cap defaults to **6** (was 15): a step that goes right takes 1-2 turns, and
+  on a slow local model each wasted turn is minutes.
+- When a round fails inside the agent, `jaz-forge` prints
+  `hint: the model struggled with the agent REPL; try --mode direct, ...`.
+
+### How direct mode extracts the file
+
+`extract_code` takes the **largest** fenced block tagged `python`/`py`; else the largest
+untagged block; else any block. A reply cut off mid-block still yields its code. With no fence
+at all the whole reply is used, minus leading chatter lines if that makes it compile. Prose
+before or after the block is ignored. An empty reply is a failed iteration (not a crash), with
+the hint that a larger or code-tuned model may do better.
+
+Budgets (`--max-calls`, `--max-cost`) cover both modes: forge meters the backend and gives each
+agent step a `BudgetPool` with what is left.
+
+Any configured backend works: `jaz.configure(llm=...)`, a surrounding `jaz.ConfigOverride`, or
+`llm=` on the call.
 
 ## Python API
 
@@ -77,11 +128,14 @@ report = run_checks(open("wordfreq.py").read(), open("test_wordfreq.py").read(),
 print(report.passed, report)
 ```
 
-`generate` / `improve` options: `llm`, `max_iterations`, `max_agent_turns` (per step,
-default 15), `cost_budget`, `calls_budget`, `timeout`, `run_script`, `lint` (ruff, on by
+`generate` / `improve` options: `llm`, `mode` (`"auto"` | `"agent"` | `"direct"`),
+`max_iterations`, `max_agent_turns` (agent mode, per step, default 6), `cost_budget`, `calls_budget`, `timeout`, `run_script`, `lint` (ruff, on by
 default when installed), `typecheck` (mypy, off by default), `python` (interpreter for the
 checks; it needs pytest), `self_check` (give the agent a `run_checks(script, tests)` tool so
 it can test inside its own step before returning) and `on_iteration` (a progress callback).
+
+`result.hints` holds plain-words advice (e.g. try `mode="direct"`) and
+`result.iterations[i].mode` says how each round was driven.
 
 `result.status` is one of `"passed"`, `"max_iterations"`, `"budget_exhausted"` or
 `"llm_error"` (a provider error such as a bad key; the message is in `result.error`).
@@ -97,6 +151,11 @@ Installing JAZ puts `jaz-forge` on `PATH` (also `python -m jaz.forge`).
 ```bash
 export OPENAI_API_KEY=sk-...                 # or the key for whichever provider you use
 export JAZ_FORGE_MODEL=openai/gpt-5-mini     # or pass --model each time
+
+# a local model (LM Studio / Ollama / vLLM): direct mode is picked automatically
+jaz-forge generate "A CLI that prints the N most common words in a file" -o wordfreq.py \
+    --stdlib-only --model openai/llama-3.1-8b-instruct --api-base http://HOST:1234/v1 \
+    --mode direct --max-calls 30 --llm-timeout 300
 
 # spec -> script.py + test_script.py, iterating until green
 jaz-forge generate "A CLI that prints the N most common words in a text file" \
@@ -114,8 +173,8 @@ jaz-forge improve legacy_tool.py --goal "Split main() into small functions"
 jaz-forge check wordfreq.py --tests test_wordfreq.py
 ```
 
-Useful flags: `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
-(repeatable, smoke-run arguments), `--notes "..."`, `--max-iterations`, `--max-turns`,
+Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
+(repeatable, smoke-run arguments), `--notes "..."`, `--max-iterations`, `--max-turns` (agent mode, default 6),
 `--max-cost`, `--max-calls`, `--timeout`, `--no-run`, `--no-lint`, `--typecheck`,
 `--self-check`, `--spec-file FILE`, `--tests-out PATH`, `--write-failed` (by default nothing
 is written unless every check passed), `--api-base URL` (local OpenAI-compatible server) and

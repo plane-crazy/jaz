@@ -13,6 +13,11 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   a limit is hit; `improve` refactors or extends a script while its locked tests stay
   green. Built on `invoke`, `ReturnType`, `scope`, `BudgetPool` and `IterationLimit`. See
   `docs/forge.md`. Generated code runs locally in a subprocess — not a security sandbox.
+- `jaz-forge --mode {auto,agent,direct}`: `direct` asks for each file in a fenced block with a
+  plain chat completion (small/local models); `auto` picks it for local backends or after the
+  agent REPL fails a step. Agent steps now return plain strings, are told not to import,
+  compile or `raise` in the REPL, get corrective feedback for those errors, and default to 6
+  turns per step; REPL `SyntaxWarning`s are captured, not printed.
 
 ## 0.2.1 — 2026-12-07
 

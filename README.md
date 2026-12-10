@@ -518,6 +518,15 @@ result = generate("...spec...", constraints=Constraints(allowed_dependencies=[])
 print(result.summary()); print(result.files().keys())
 ```
 
+`--mode auto` (the default) drives a hosted model as a JAZ agent, and a local one (any
+`--api-base`, `ollama/...`, `lm_studio/...`) with a plain chat completion that returns the file in a
+fenced block, which small models handle far better; `--mode agent|direct` forces either:
+
+```bash
+jaz-forge generate "..." -o tool.py --model openai/llama-3.1-8b-instruct \
+    --api-base http://HOST:1234/v1 --mode direct --max-calls 30
+```
+
 Generated code runs on your machine in a subprocess with a timeout — process isolation,
 not a security sandbox. Full guide: [docs/forge.md](docs/forge.md).
 
