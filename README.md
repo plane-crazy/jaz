@@ -496,6 +496,31 @@ with jaz.ConfigOverride(llm=MockLLM(scripted)):
 
 The configured model id is sent verbatim: JAZ neither strips nor rewrites a `provider/` prefix, so write the id the backend's own documentation uses. A backend is chosen by configuring it, not by prefixing the model — the prefix tells the configured backend which provider to route to, and a backend that does not route (`SGLangLLM`) sends the id to its own server verbatim.
 
+## Script forge: generate, test and improve Python scripts
+
+`jaz.forge` (and the `jaz-forge` command) turns a natural-language spec into a complete
+Python script **plus pytest tests**, runs them in a temporary directory (smoke run, pytest,
+and ruff/mypy when installed), and feeds failures back to the model until everything
+passes or an iteration/cost limit is hit, keeping every iteration. `improve` refactors or
+extends an existing script while its tests, locked, stay green.
+
+```bash
+export JAZ_FORGE_MODEL=openai/gpt-5-mini OPENAI_API_KEY=sk-...
+jaz-forge generate "A CLI that prints the N most common words in a file" -o wordfreq.py --max-cost 1
+jaz-forge improve wordfreq.py --tests test_wordfreq.py --goal "Add a --min-length option"
+```
+
+```python
+from jaz.forge import Constraints, generate
+
+result = generate("...spec...", constraints=Constraints(allowed_dependencies=[]),
+                  max_iterations=5, cost_budget=1.0)
+print(result.summary()); print(result.files().keys())
+```
+
+Generated code runs on your machine in a subprocess with a timeout — process isolation,
+not a security sandbox. Full guide: [docs/forge.md](docs/forge.md).
+
 ## Architecture
 
 ```

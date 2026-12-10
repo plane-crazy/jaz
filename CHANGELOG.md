@@ -3,6 +3,17 @@
 All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 (`jaz-lang`); the import name is `jaz`.
 
+## Unreleased (fork: plane-crazy/jaz)
+
+### Added
+
+- **`jaz.forge` and the `jaz-forge` command**: generate a complete Python script and its
+  pytest tests from a spec, run them in a temporary directory (syntax, allowed imports,
+  smoke run, pytest, ruff/mypy when installed) and repair from the failures until green or
+  a limit is hit; `improve` refactors or extends a script while its locked tests stay
+  green. Built on `invoke`, `ReturnType`, `scope`, `BudgetPool` and `IterationLimit`. See
+  `docs/forge.md`. Generated code runs locally in a subprocess — not a security sandbox.
+
 ## 0.2.1 — 2026-12-07
 
 ### Added
