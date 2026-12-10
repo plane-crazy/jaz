@@ -94,12 +94,12 @@ def test_cli(tmp_path, capsys) -> None:
 def _offline_model() -> BaseLLM:
     def reply(messages: list) -> str:
         text = "\n".join(str(m.get("content", "")) for m in messages)
-        if "Fix every failure in `report`" in text:
-            return (
-                f"return Candidate(script={_FIXED!r}, tests={_TESTS!r}, "
-                "notes='Sort ties alphabetically instead of by first appearance.')"
-            )
-        if "Write a pytest test module" in text:
+        if "by changing the SCRIPT" in text:
+            return f"return {_FIXED!r}"
+        if (
+            "Decide whether the TESTS are wrong" in text
+            or "Write a pytest test module" in text
+        ):
             return f"return {_TESTS!r}"
         return f"return {_DRAFT!r}"
 
@@ -120,6 +120,7 @@ def main() -> int:
         script_name="wordfreq.py",
         constraints=Constraints(python_version="3.12", allowed_dependencies=[]),
         llm=llm,
+        mode="agent" if "--offline" in sys.argv else "auto",
         max_iterations=5,
         cost_budget=None if "--offline" in sys.argv else 1.00,
         on_iteration=lambda it: print(

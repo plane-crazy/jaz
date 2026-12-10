@@ -6,12 +6,15 @@ import pytest
 
 from jaz.forge._cli import main
 
-from .conftest import BUGGY, FIXED, TESTS, ret, ret_candidate
+from .conftest import BUGGY, FIXED, TESTS, fenced, ret
 
 
 def test_generate_writes_script_and_tests(fake, tmp_path, capsys):
     model = fake(
-        script=ret(BUGGY), tests=ret(TESTS), repair=ret_candidate(FIXED, TESTS)
+        write_script=ret(BUGGY),
+        write_tests=ret(TESTS),
+        repair_tests=ret(TESTS),
+        repair_script=ret(FIXED),
     )
     out = tmp_path / "script.py"
     hist = tmp_path / "hist"
@@ -29,7 +32,10 @@ def test_generate_writes_script_and_tests(fake, tmp_path, capsys):
 
 def test_generate_failure_writes_nothing_and_exits_1(fake, tmp_path):
     model = fake(
-        script=ret(BUGGY), tests=ret(TESTS), repair=ret_candidate(BUGGY, TESTS)
+        write_script=ret(BUGGY),
+        write_tests=ret(TESTS),
+        repair_tests=ret(TESTS),
+        repair_script=ret(BUGGY),
     )
     out = tmp_path / "script.py"
     assert (
@@ -58,7 +64,7 @@ def test_generate_failure_writes_nothing_and_exits_1(fake, tmp_path):
 def test_spec_file(fake, tmp_path):
     spec = tmp_path / "spec.md"
     spec.write_text("add two ints")
-    model = fake(script=ret(FIXED), tests=ret(TESTS))
+    model = fake(write_script=ret(FIXED), write_tests=ret(TESTS))
     assert (
         main(
             ["generate", "--spec-file", str(spec), "-o", str(tmp_path / "script.py")],
@@ -76,7 +82,7 @@ def test_improve_in_place_with_backup(fake, tmp_path):
     tests = tmp_path / "test_script.py"
     script.write_text(FIXED)
     tests.write_text(TESTS)
-    model = fake(improve=ret_candidate(IMPROVED, EXTRA))
+    model = fake(improve_script=ret(IMPROVED), improve_tests=ret(EXTRA))
     code = main(
         ["improve", str(script), "--tests", str(tests), "--goal", "add sub"],
         llm=model.llm,
@@ -116,3 +122,41 @@ def test_offline_example_runs(tmp_path, monkeypatch):
         runpy.run_path(str(example), run_name="__main__")
     assert exc.value.code == 0
     assert (tmp_path / "forge_out" / "wordfreq.py").exists()
+
+
+def test_mode_flag_and_progress_line(fake, tmp_path, capsys):
+    model = fake(write_script=fenced(FIXED), write_tests=fenced(TESTS))
+    out = tmp_path / "script.py"
+    code = main(["generate", "add", "-o", str(out), "--mode", "direct"], llm=model.llm)
+    assert code == 0
+    assert "[1] generate (direct): all checks passed" in capsys.readouterr().err
+
+
+def test_failed_agent_run_prints_the_direct_hint(fake, tmp_path, capsys):
+    model = fake(write_script="print('stuck')", write_tests=ret(TESTS))
+    code = main(
+        [
+            "generate",
+            "add",
+            "-o",
+            str(tmp_path / "s.py"),
+            "--mode",
+            "agent",
+            "--max-turns",
+            "2",
+            "--max-iterations",
+            "1",
+        ],
+        llm=model.llm,
+    )
+    assert code == 1
+    assert "hint: the model struggled with the agent REPL; try --mode direct" in (
+        capsys.readouterr().err
+    )
+
+
+def test_default_max_turns_is_small():
+    from jaz.forge._cli import build_parser
+
+    args = build_parser().parse_args(["generate", "x"])
+    assert args.max_turns == 6 and args.mode == "auto"
