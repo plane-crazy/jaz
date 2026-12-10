@@ -1,0 +1,312 @@
+"""``jaz-forge``: generate, improve or check a Python script from the command line.
+
+    jaz-forge generate "spec text" -o script.py [--tests-out test_script.py]
+    jaz-forge improve script.py [--tests test_script.py] [--goal "..."]
+    jaz-forge check script.py --tests test_script.py
+
+The model comes from ``--model`` or ``$JAZ_FORGE_MODEL``: a LiteLLM route such as
+``openai/gpt-5-mini`` or ``anthropic/claude-sonnet-4-5`` (its provider key read from the
+usual variable, e.g. ``OPENAI_API_KEY``), or ``copilot:<id>`` for the GitHub Copilot backend.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from ._forge import generate, improve
+from ._runner import run_checks
+from ._types import Constraints, ForgeResult, Iteration
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from ..llm import BaseLLM
+
+_WARNING = (
+    "note: generated code runs on this machine in a subprocess with a timeout; "
+    "this is not a security sandbox."
+)
+
+
+def _build_llm(model: str | None, api_base: str | None) -> BaseLLM:
+    model = model or os.environ.get("JAZ_FORGE_MODEL")
+    if not model:
+        raise SystemExit(
+            "jaz-forge: no model. Pass --model (e.g. --model openai/gpt-5-mini) or set "
+            "JAZ_FORGE_MODEL, and export that provider's API key (e.g. OPENAI_API_KEY)."
+        )
+    if model.startswith("copilot:"):
+        from ..llm import GitHubCopilotLLM
+
+        return GitHubCopilotLLM(model=model.removeprefix("copilot:"))
+    from ..llm import LiteLLM
+
+    if api_base:
+        return LiteLLM(model=model, api_base=api_base)
+    return LiteLLM(model=model)
+
+
+def _add_common(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--model",
+        help="LiteLLM route (openai/gpt-5-mini) or copilot:<id>; "
+        "default $JAZ_FORGE_MODEL",
+    )
+    p.add_argument("--api-base", help="base URL for an OpenAI-compatible/local server")
+    p.add_argument(
+        "--python-version", help="target Python version told to the model, e.g. 3.12"
+    )
+    p.add_argument(
+        "--allow-dep",
+        action="append",
+        default=None,
+        metavar="DIST",
+        help="third-party distribution the script may import (repeatable)",
+    )
+    p.add_argument(
+        "--stdlib-only",
+        action="store_true",
+        help="allow no third-party imports (checked)",
+    )
+    p.add_argument(
+        "--run-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help="argument for the smoke run `python script.py ARG...` (repeatable)",
+    )
+    p.add_argument("--notes", default="", help="other requirements, in plain words")
+    p.add_argument("--max-iterations", type=int, default=5)
+    p.add_argument(
+        "--max-turns",
+        type=int,
+        default=15,
+        help="max agent turns per model step (0 = unlimited)",
+    )
+    p.add_argument(
+        "--max-cost", type=float, default=None, help="USD budget for the whole run"
+    )
+    p.add_argument(
+        "--max-calls", type=int, default=None, help="LLM-call budget for the run"
+    )
+    p.add_argument("--timeout", type=float, default=60.0, help="seconds per subprocess")
+    p.add_argument(
+        "--no-run", action="store_true", help="skip the smoke run of the script"
+    )
+    p.add_argument("--no-lint", action="store_true", help="skip ruff")
+    p.add_argument(
+        "--typecheck", action="store_true", help="also run mypy if installed"
+    )
+    p.add_argument(
+        "--self-check",
+        action="store_true",
+        help="let the agent run the checks itself inside a step",
+    )
+    p.add_argument(
+        "--history-dir", help="write every iteration's files and report here"
+    )
+    p.add_argument(
+        "--write-failed",
+        action="store_true",
+        help="write the last candidate even if its checks failed",
+    )
+    p.add_argument("-q", "--quiet", action="store_true")
+
+
+def _constraints(args: argparse.Namespace) -> Constraints:
+    deps: tuple[str, ...] | None = (
+        () if args.stdlib_only else (tuple(args.allow_dep) if args.allow_dep else None)
+    )
+    return Constraints(
+        python_version=args.python_version,
+        allowed_dependencies=deps,
+        smoke_args=tuple(args.run_arg),
+        notes=args.notes,
+    )
+
+
+def _progress(quiet: bool):
+    def show(it: Iteration) -> None:
+        if quiet:
+            return
+        if it.error:
+            line = "error: " + it.error.splitlines()[-1]
+        elif it.report is not None and it.report.passed:
+            line = "all checks passed"
+        elif it.report is not None:
+            line = "failed: " + ", ".join(c.name for c in it.report.failed)
+        else:
+            line = "no candidate"
+        print(
+            f"[{it.index}] {it.phase}: {line} ({it.duration_s:.1f}s)", file=sys.stderr
+        )
+
+    return show
+
+
+def _write(path: Path, source: str, *, backup: bool) -> None:
+    if backup and path.exists() and path.read_text(encoding="utf-8") != source:
+        shutil.copy2(path, path.with_name(path.name + ".bak"))
+    path.write_text(source, encoding="utf-8")
+    print(f"wrote {path}", file=sys.stderr)
+
+
+def _report(result: ForgeResult, args: argparse.Namespace) -> None:
+    if args.history_dir:
+        print(f"history: {result.save_history(args.history_dir)}", file=sys.stderr)
+    print(result.summary(), file=sys.stderr)
+    last = next((it for it in reversed(result.iterations) if it.report), None)
+    if not result.passed and last is not None and not args.quiet:
+        print("\nlast report:\n" + str(last.report), file=sys.stderr)
+
+
+def _common_kwargs(args: argparse.Namespace, llm: BaseLLM) -> dict:
+    return {
+        "constraints": _constraints(args),
+        "llm": llm,
+        "max_iterations": args.max_iterations,
+        "max_agent_turns": args.max_turns or None,
+        "cost_budget": args.max_cost,
+        "calls_budget": args.max_calls,
+        "timeout": args.timeout,
+        "run_script": not args.no_run,
+        "lint": not args.no_lint,
+        "typecheck": args.typecheck,
+        "self_check": args.self_check,
+        "on_iteration": _progress(args.quiet),
+    }
+
+
+def _cmd_generate(args: argparse.Namespace, llm: BaseLLM | None) -> int:
+    spec = (
+        Path(args.spec_file).read_text(encoding="utf-8")
+        if args.spec_file
+        else args.spec
+    )
+    if not spec:
+        raise SystemExit("jaz-forge generate: give a spec, or --spec-file")
+    out = Path(args.output)
+    llm = llm or _build_llm(args.model, args.api_base)
+    print(_WARNING, file=sys.stderr)
+    result = generate(spec, script_name=out.name, **_common_kwargs(args, llm))
+    _report(result, args)
+    if result.candidate is not None and (result.passed or args.write_failed):
+        _write(out, result.candidate.script, backup=True)
+        tests_out = (
+            Path(args.tests_out) if args.tests_out else out.with_name(result.tests_name)
+        )
+        _write(tests_out, result.candidate.tests, backup=True)
+    return 0 if result.passed else 1
+
+
+def _cmd_improve(args: argparse.Namespace, llm: BaseLLM | None) -> int:
+    src = Path(args.script)
+    script = src.read_text(encoding="utf-8")
+    tests_path = Path(args.tests) if args.tests else None
+    tests = tests_path.read_text(encoding="utf-8") if tests_path else None
+    out = Path(args.output) if args.output else src
+    if out.name != src.name:
+        raise SystemExit(
+            "jaz-forge improve: -o must keep the script's file name "
+            "(the tests import it by module name); use another directory"
+        )
+    llm = llm or _build_llm(args.model, args.api_base)
+    print(_WARNING, file=sys.stderr)
+    result = improve(
+        script,
+        tests,
+        goal=args.goal,
+        script_name=src.name,
+        tests_name=tests_path.name if tests_path else None,
+        **_common_kwargs(args, llm),
+    )
+    _report(result, args)
+    if result.candidate is not None and (result.passed or args.write_failed):
+        for name, source in result.files().items():
+            _write(out.parent / name, source, backup=True)
+    return 0 if result.passed else 1
+
+
+def _cmd_check(args: argparse.Namespace, llm: BaseLLM | None) -> int:
+    src = Path(args.script)
+    tests_path = (
+        Path(args.tests) if args.tests else src.with_name(f"test_{src.stem}.py")
+    )
+    print(_WARNING, file=sys.stderr)
+    report = run_checks(
+        src.read_text(encoding="utf-8"),
+        tests_path.read_text(encoding="utf-8"),
+        script_name=src.name,
+        tests_name=tests_path.name,
+        constraints=_constraints(args),
+        timeout=args.timeout,
+        run_script=not args.no_run,
+        lint=not args.no_lint,
+        typecheck=args.typecheck,
+    )
+    print(report)
+    return 0 if report.passed else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="jaz-forge",
+        description="Generate, test and improve complete Python scripts with JAZ.",
+        epilog=_WARNING,
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    g = sub.add_parser(
+        "generate", help="write a script + tests from a spec, iterate to green"
+    )
+    g.add_argument("spec", nargs="?", help="what the script should do")
+    g.add_argument("--spec-file", help="read the spec from a file instead")
+    g.add_argument(
+        "-o", "--output", default="script.py", help="script path (default script.py)"
+    )
+    g.add_argument(
+        "--tests-out", help="tests path (default test_<stem>.py beside the script)"
+    )
+    _add_common(g)
+    g.set_defaults(func=_cmd_generate)
+
+    i = sub.add_parser(
+        "improve", help="refactor/extend a script while its tests stay green"
+    )
+    i.add_argument("script")
+    i.add_argument(
+        "--tests",
+        help="existing pytest file to keep green (locked); if omitted, "
+        "characterization tests are generated first",
+    )
+    i.add_argument(
+        "--goal",
+        default="Refactor for clarity, robustness and maintainability "
+        "without changing behavior.",
+        help="what to improve or add",
+    )
+    i.add_argument(
+        "-o", "--output", help="where to write (default: in place, with .bak backups)"
+    )
+    _add_common(i)
+    i.set_defaults(func=_cmd_improve)
+
+    c = sub.add_parser("check", help="run the checks only (no LLM)")
+    c.add_argument("script")
+    c.add_argument(
+        "--tests", help="pytest file (default test_<stem>.py beside the script)"
+    )
+    _add_common(c)
+    c.set_defaults(func=_cmd_check)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None, *, llm: BaseLLM | None = None) -> int:
+    """Entry point. ``llm`` overrides ``--model`` (used by tests to pass a mock)."""
+    args = build_parser().parse_args(argv)
+    return args.func(args, llm)
