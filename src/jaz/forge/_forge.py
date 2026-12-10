@@ -1,15 +1,25 @@
 """The generate → test → repair loop, built from JAZ's own primitives.
 
-Each model step is one ``jaz.invoke``: the spec, the previous candidate and the run report
-are keyword inputs (rendered by their ``__str__``), ``ReturnType`` fixes what comes back
-(a ``str`` script, or a :class:`Candidate`), and the ambient values every step shares — the
-``constraints`` and, with ``self_check``, the ``run_checks`` tool — are bound once with
-``jaz.scope`` so any sub-invoke the agent starts sees them too. The loop around the invokes
-is deterministic Python: run the checks, record the iteration, feed the report back.
+Every model step returns **one file's source as a plain ``str``** (a script, or a pytest
+module). Two ways to drive the model, chosen with ``mode=``:
 
-Budgets use the stock hooks: one ``BudgetPool`` around the whole run (cost in USD and/or
-LLM calls across every invoke and sub-invoke), and an optional ``IterationLimit`` per invoke
-so a single step cannot spin forever.
+``"agent"``
+    Each step is one ``jaz.invoke``: the spec, the previous script/tests and the run report
+    are keyword inputs (rendered by their ``__str__``), ``ReturnType(str)`` fixes what comes
+    back, the values every step shares (``constraints`` and, with ``self_check``, a
+    ``run_checks`` tool) are bound once with ``jaz.scope``, and ``IterationLimit`` /
+    ``BudgetPool`` cap turns and spend. Best with strong hosted models.
+``"direct"``
+    Each step is one plain chat completion asking for the file in a fenced ```python block,
+    which is then extracted. No REPL, so it suits small and local models.
+``"auto"`` (default)
+    ``direct`` when the backend looks local (a custom ``api_base``, an ``ollama/…``,
+    ``lm_studio/…`` or ``hosted_vllm/…`` route, SGLang), ``agent`` otherwise; and if the agent
+    REPL itself fails a step (the model raises, never returns, hits a forbidden builtin) it
+    switches to ``direct`` for the rest of the run.
+
+The loop around the steps is deterministic Python: run the checks, record the iteration,
+feed the report back.
 """
 
 from __future__ import annotations
@@ -19,7 +29,7 @@ import traceback
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from .._config import ConfigOverride, get_config
 from .._invoke import invoke
@@ -27,15 +37,36 @@ from .._scope import scope
 from ..exceptions import BudgetPoolExhaustedError, LLMError
 from ..hooks import BudgetPool, IterationLimit, ReturnType
 from . import _prompts
+from ._coach import ReplCoach, hint_for, quiet_repl_warnings
+from ._direct import (
+    Meter,
+    NoCodeError,
+    extract_code,
+    is_empty_tests,
+    looks_local,
+    render_messages,
+)
 from ._runner import run_checks
 from ._types import Candidate, Constraints, ForgeResult, Iteration, Phase, RunReport
 
 if TYPE_CHECKING:
     from ..llm import BaseLLM
 
+Mode = Literal["auto", "agent", "direct"]
 
-class _Settings:
-    """Everything one forge run holds fixed; one instance per run."""
+#: Default per-step agent turn cap. A step that goes right takes 1-2 turns (the model returns
+#: the file at once); on a slow local model each wasted turn costs minutes, so 6 is generous.
+DEFAULT_MAX_AGENT_TURNS = 6
+
+_AGENT_HINT = (
+    "the model struggled with the agent REPL; try --mode direct, which asks for the file in "
+    "a fenced code block instead (the model raised, tried to import/compile there, or "
+    "never returned a value)"
+)
+
+
+class _Run:
+    """Everything one forge run holds fixed or accumulates; one instance per run."""
 
     def __init__(
         self,
@@ -43,6 +74,7 @@ class _Settings:
         script_name: str,
         constraints: Constraints,
         llm: BaseLLM | None,
+        mode: Mode,
         max_iterations: int,
         max_agent_turns: int | None,
         cost_budget: float | None,
@@ -57,6 +89,8 @@ class _Settings:
     ) -> None:
         if max_iterations < 1:
             raise ValueError(f"max_iterations must be >= 1, got {max_iterations}")
+        if mode not in ("auto", "agent", "direct"):
+            raise ValueError(f"mode must be 'auto', 'agent' or 'direct', got {mode!r}")
         if not script_name.endswith(".py") or not Path(script_name).stem.isidentifier():
             raise ValueError(
                 f"script_name must be an importable module file such as 'script.py', "
@@ -66,6 +100,10 @@ class _Settings:
         self.module = Path(script_name).stem
         self.constraints = constraints
         self.llm = llm
+        self.requested_mode: Mode = mode
+        self.mode_now: Literal["agent", "direct"] = (
+            "direct" if mode == "direct" else "agent"
+        )
         self.max_iterations = max_iterations
         self.max_agent_turns = max_agent_turns
         self.cost_budget = cost_budget
@@ -79,6 +117,12 @@ class _Settings:
         self.on_iteration = on_iteration
         self.tests_name = f"test_{self.module}.py"
         self.locked: dict[str, str] = {}
+        self.meter: Meter | None = None
+        self.pending_hint: str | None = None
+        self.hints: list[str] = []
+        self.repl_warnings: list[str] = []
+
+    # --- checks -----------------------------------------------------------------
 
     def check(self, candidate: Candidate) -> RunReport:
         return run_checks(
@@ -95,70 +139,141 @@ class _Settings:
             python=self.python,
         )
 
-    def hooks(self) -> tuple[Any, ...]:
-        if self.max_agent_turns is None:
-            return ()
-        return (IterationLimit(self.max_agent_turns),)
+    def _self_check_tool(self) -> Callable[[str, str], RunReport]:
+        run = self
 
-    def task(self, text: str) -> str:
-        text = text.replace("{module}", self.module)
-        if self.self_check:
-            text += "\n\n" + _prompts.SELF_CHECK
-        return text
+        def run_checks(script: str, tests: str) -> RunReport:
+            """Run the script and its tests the way they will be judged; returns the report."""
+            return run.check(Candidate(script=script, tests=tests))
+
+        return run_checks
+
+    # --- run-wide context -------------------------------------------------------
 
     def ambient(self) -> ExitStack:
-        """Open the run-wide context: LLM override, budget pool, scoped inputs."""
+        """Open the run-wide context: metered LLM override, scoped inputs, warning capture."""
+        # Fail fast on a missing/invalid LLM config rather than recording it as
+        # `max_iterations` failed iterations.
+        inner = self.llm if self.llm is not None else get_config().llm
+        self.meter = Meter(
+            inner, calls_budget=self.calls_budget, cost_budget=self.cost_budget
+        )
+        if self.requested_mode == "auto" and looks_local(inner):
+            self.mode_now = "direct"
         stack = ExitStack()
-        if self.llm is not None:
-            stack.enter_context(ConfigOverride(llm=self.llm))
-        if self.cost_budget is not None or self.calls_budget is not None:
-            stack.enter_context(
-                BudgetPool(cost_budget=self.cost_budget, calls_budget=self.calls_budget)
-            )
-        bound: dict[str, object] = {"constraints": self.constraints}
-        if self.self_check:
-            bound["run_checks"] = self._self_check_tool()
-        stack.enter_context(scope(**bound))
         try:
-            # Fail fast on a missing/invalid LLM config rather than recording it as
-            # `max_iterations` failed iterations.
-            get_config()
+            stack.enter_context(ConfigOverride(llm=self.meter))
+            bound: dict[str, object] = {"constraints": self.constraints}
+            if self.self_check:
+                bound["run_checks"] = self._self_check_tool()
+            stack.enter_context(scope(**bound))
+            stack.enter_context(quiet_repl_warnings(self.repl_warnings))
         except BaseException:
             stack.close()
             raise
         return stack
 
-    def _self_check_tool(self) -> Callable[[str, str], RunReport]:
-        settings = self
+    # --- one model step: returns one file's source ------------------------------
 
-        def run_checks(script: str, tests: str) -> RunReport:
-            """Run the script and its tests the way they will be judged; returns the report."""
-            return settings.check(Candidate(script=script, tests=tests))
+    def write(self, kind: str, **inputs: object) -> str:
+        """Ask the model for one file (``kind`` names the task in ``_prompts.TASKS``)."""
+        inputs = {k: v for k, v in inputs.items() if v is not None}
+        if self.mode_now == "direct":
+            return self._write_direct(kind, inputs)
+        return self._write_agent(kind, inputs)
 
-        return run_checks
+    def _write_direct(self, kind: str, inputs: dict[str, object]) -> str:
+        assert self.meter is not None
+        messages = render_messages(
+            kind,
+            {
+                "constraints": self.constraints,
+                "script_name": self.script_name,
+                **inputs,
+            },
+        )
+        code = extract_code(self.meter.direct(messages))
+        return "" if kind == "improve_tests" and is_empty_tests(code) else code
+
+    def _write_agent(self, kind: str, inputs: dict[str, object]) -> str:
+        assert self.meter is not None
+        reason = self.meter.exhausted()
+        if reason:
+            raise BudgetPoolExhaustedError(reason)
+        task = _prompts.TASKS[kind] + "\n\n" + _prompts.AGENT_RULES
+        if self.self_check:
+            task += "\n\n" + _prompts.SELF_CHECK
+        if self.pending_hint:
+            inputs = {**inputs, "previous_attempt_problem": self.pending_hint}
+            task += (
+                "\n\n`previous_attempt_problem` says why your last attempt at this step "
+                "failed; avoid it."
+            )
+        with ExitStack() as stack:
+            rc, rcost = self.meter.remaining_calls(), self.meter.remaining_cost()
+            if rc is not None or rcost is not None:
+                stack.enter_context(BudgetPool(calls_budget=rc, cost_budget=rcost))
+            hooks: list[Any] = [ReplCoach()]
+            if self.max_agent_turns is not None:
+                hooks.append(IterationLimit(self.max_agent_turns))
+            out = invoke(
+                ReturnType(str),
+                *hooks,
+                task=task,
+                script_name=self.script_name,
+                **inputs,
+            )
+        if "```" in out:  # the model fenced its answer anyway
+            out = extract_code(out)
+        if not out.strip():
+            raise NoCodeError("the model returned an empty string")
+        return out if kind != "improve_tests" or not is_empty_tests(out) else ""
+
+    # --- failure bookkeeping ----------------------------------------------------
+
+    def note_failure(self, exc: Exception, text: str) -> None:
+        """A step died inside the model/agent (not an LLM or budget error)."""
+        if self.mode_now == "direct":
+            self._hint(
+                "the model's reply held no usable code; a larger or code-tuned model "
+                "may do better"
+            )
+            return
+        self.pending_hint = hint_for(text) or (
+            f"your last attempt ended with an error ({text.splitlines()[-1]}); return the "
+            "file text as a str on your first turn"
+        )
+        self._hint(_AGENT_HINT)
+        if self.requested_mode == "auto":
+            self.mode_now = "direct"
+            self._hint("auto mode switched to direct mode for the rest of the run")
+
+    def _hint(self, text: str) -> None:
+        if text not in self.hints:
+            self.hints.append(text)
 
 
 def write_script(
     spec: str, *, constraints: Constraints | None = None, script_name: str = "script.py"
 ) -> str:
-    """One invoke: a complete script for ``spec``, as source text (no checks run).
+    """One agent invoke: a complete script for ``spec``, as source text (no checks run).
 
     Uses whatever LLM is configured (``jaz.configure`` / ``jaz.ConfigOverride``).
     """
+    task = _prompts.TASKS["write_script"] + "\n\n" + _prompts.AGENT_RULES
     with scope(constraints=constraints or Constraints()):
         return invoke(
-            ReturnType(str),
-            task=_prompts.WRITE_SCRIPT,
-            spec=spec,
-            script_name=script_name,
+            ReturnType(str), ReplCoach(), task=task, spec=spec, script_name=script_name
         )
 
 
 def write_tests(spec: str, script: str, *, script_name: str = "script.py") -> str:
-    """One invoke: a pytest module for ``script`` (which implements ``spec``)."""
+    """One agent invoke: a pytest module for ``script`` (which implements ``spec``)."""
+    task = _prompts.TASKS["write_tests"] + "\n\n" + _prompts.AGENT_RULES
     return invoke(
         ReturnType(str),
-        task=_prompts.WRITE_TESTS.replace("{module}", Path(script_name).stem),
+        ReplCoach(),
+        task=task,
         spec=spec,
         script=script,
         script_name=script_name,
@@ -166,10 +281,11 @@ def write_tests(spec: str, script: str, *, script_name: str = "script.py") -> st
 
 
 def _record(
-    s: _Settings,
+    run: _Run,
     history: list[Iteration],
     phase: Phase,
     start: float,
+    mode: str,
     candidate: Candidate | None,
     report: RunReport | None,
     error: str | None = None,
@@ -181,10 +297,11 @@ def _record(
         report=report,
         error=error,
         duration_s=time.monotonic() - start,
+        mode=mode,
     )
     history.append(it)
-    if s.on_iteration is not None:
-        s.on_iteration(it)
+    if run.on_iteration is not None:
+        run.on_iteration(it)
     return it
 
 
@@ -193,7 +310,7 @@ def _error_text(exc: BaseException) -> str:
 
 
 def _finish(
-    s: _Settings,
+    run: _Run,
     history: list[Iteration],
     status: str,
     error: str | None = None,
@@ -213,37 +330,39 @@ def _finish(
         status=status,  # type: ignore[arg-type]
         iterations=history,
         candidate=candidate,
-        script_name=s.script_name,
-        tests_name=s.tests_name,
+        script_name=run.script_name,
+        tests_name=run.tests_name,
         error=error,
         generated_locked_tests=generated_locked or {},
+        hints=list(run.hints),
+        repl_warnings=list(run.repl_warnings),
     )
 
 
 def _step(
-    s: _Settings,
-    history: list[Iteration],
-    phase: Phase,
-    produce: Callable[[], Candidate],
+    run: _Run, history: list[Iteration], phase: Phase, produce: Callable[[], Candidate]
 ) -> tuple[Iteration | None, str | None]:
     """Run one model step plus checks. Returns (iteration, stop status or None)."""
     start = time.monotonic()
+    mode = run.mode_now
     try:
         candidate = produce()
     except BudgetPoolExhaustedError as exc:
-        _record(s, history, phase, start, None, None, _error_text(exc))
+        _record(run, history, phase, start, mode, None, None, _error_text(exc))
         return None, "budget_exhausted"
     except LLMError as exc:
-        _record(s, history, phase, start, None, None, _error_text(exc))
+        _record(run, history, phase, start, mode, None, None, _error_text(exc))
         return None, "llm_error"
     except Exception as exc:  # noqa: BLE001 - any agent-side failure is one failed iteration
-        # The agent raised (its own `raise` propagates out of `invoke` as itself), ran out
-        # of turns, or never returned the right type: a failed iteration, not a failed run —
-        # the next one starts over from the last candidate. Configuration errors cannot land
+        # The agent raised, ran out of turns, never returned the right type, or the reply held
+        # no code: a failed iteration, not a failed run. Configuration errors cannot land
         # here: `ambient()` checks the config before the first step.
-        return _record(s, history, phase, start, None, None, _error_text(exc)), None
-    report = s.check(candidate)
-    return _record(s, history, phase, start, candidate, report), None
+        text = _error_text(exc)
+        run.note_failure(exc, text)
+        return _record(run, history, phase, start, mode, None, None, text), None
+    run.pending_hint = None
+    report = run.check(candidate)
+    return _record(run, history, phase, start, mode, candidate, report), None
 
 
 def _last_checked(history: list[Iteration]) -> Iteration | None:
@@ -253,14 +372,48 @@ def _last_checked(history: list[Iteration]) -> Iteration | None:
     return None
 
 
+def _tests_suspect(report: RunReport | None, tests_name: str) -> bool:
+    """Whether the tests may be at fault: pytest failed, or the syntax check hit the tests file."""
+    if report is None:
+        return False
+    for c in report.failed:
+        if c.name == "pytest" or (c.name == "syntax" and tests_name in c.output):
+            return True
+    return False
+
+
+_COMMON_DOC = """
+    Args:
+        constraints: Python version, allowed dependencies, smoke-run arguments, notes.
+        script_name: File name of the script; its stem is the module tests import.
+        llm: Backend to use for this run; default is the globally configured one.
+        mode: ``"agent"`` drives each step as a JAZ invoke, ``"direct"`` as one plain chat
+            completion with the file in a fenced block (for small/local models), ``"auto"``
+            (default) picks ``direct`` for local-looking backends (custom ``api_base``,
+            ``ollama/``, ``lm_studio/``, ``hosted_vllm/``) and ``agent`` otherwise, and
+            falls back to ``direct`` if the agent REPL fails a step.
+        max_iterations: Total iterations, the first included.
+        max_agent_turns: Per-step cap on agent turns (agent mode); ``None`` = no cap.
+        cost_budget: USD ceiling for the whole run (needs a backend that reports cost).
+        calls_budget: LLM-call ceiling for the whole run, both modes.
+        timeout: Seconds per subprocess (smoke run, pytest, ruff, mypy).
+        run_script: Whether to smoke-run the script.
+        lint: Run ruff when it is installed. ``typecheck``: run mypy when installed.
+        python: Interpreter for the checks (needs pytest); default this one.
+        self_check: Agent mode: give the agent a ``run_checks(script, tests)`` tool.
+        on_iteration: Called with each :class:`Iteration` as it is recorded.
+"""
+
+
 def generate(
     spec: str,
     *,
     constraints: Constraints | None = None,
     script_name: str = "script.py",
     llm: BaseLLM | None = None,
+    mode: Mode = "auto",
     max_iterations: int = 5,
-    max_agent_turns: int | None = 15,
+    max_agent_turns: int | None = DEFAULT_MAX_AGENT_TURNS,
     cost_budget: float | None = None,
     calls_budget: int | None = None,
     timeout: float = 60.0,
@@ -273,39 +426,23 @@ def generate(
 ) -> ForgeResult:
     """Generate a script and its pytest tests from ``spec``, then repair until green.
 
-    Iteration 1 writes the script (one invoke) and, separately, its tests (another invoke,
-    which sees the spec and the script). Each later iteration hands the model the previous
-    candidate and its :class:`RunReport` and asks for a fixed :class:`Candidate`. The loop
-    stops when every check passes, after ``max_iterations`` iterations, or when the
-    ``BudgetPool`` (``cost_budget`` USD / ``calls_budget`` LLM calls, whole run) runs out.
+    Iteration 1 writes the script and, in a separate model step, its tests (which sees the
+    spec and the script). Each later iteration hands the model the previous script, tests
+    and :class:`RunReport`: it may correct the tests (only when pytest failed) and then the
+    script. The loop stops when every check passes, after ``max_iterations`` iterations, or
+    when the call/cost budget runs out.
 
     The candidate's code runs on this machine in a subprocess with a timeout — not a
     sandbox. See :mod:`jaz.forge`.
-
-    Args:
-        spec: What the script should do, in natural language.
-        constraints: Python version, allowed dependencies, smoke-run arguments, notes.
-        script_name: File name of the script; its stem is the module tests import.
-        llm: Backend to use for this run; default is the globally configured one.
-        max_iterations: Total iterations, the first included.
-        max_agent_turns: Per-invoke cap on agent turns (``IterationLimit``); ``None`` = none.
-        cost_budget: USD ceiling for the whole run (needs a backend that reports cost).
-        calls_budget: LLM-call ceiling for the whole run.
-        timeout: Seconds per subprocess (smoke run, pytest, ruff, mypy).
-        run_script: Whether to smoke-run the script.
-        lint: Run ruff when it is installed. ``typecheck``: run mypy when installed.
-        python: Interpreter for the checks (needs pytest); default this one.
-        self_check: Give the agent a ``run_checks(script, tests)`` tool so it can test
-            inside its own turn before returning (more LLM turns, fewer iterations).
-        on_iteration: Called with each :class:`Iteration` as it is recorded.
-
+    __COMMON__
     Returns:
         A :class:`ForgeResult` with every iteration's candidate and report.
     """
-    s = _Settings(
+    run = _Run(
         script_name=script_name,
         constraints=constraints or Constraints(),
         llm=llm,
+        mode=mode,
         max_iterations=max_iterations,
         max_agent_turns=max_agent_turns,
         cost_budget=cost_budget,
@@ -321,49 +458,44 @@ def generate(
     history: list[Iteration] = []
 
     def first() -> Candidate:
-        script = invoke(
-            ReturnType(str),
-            *s.hooks(),
-            task=s.task(_prompts.WRITE_SCRIPT),
-            spec=spec,
-            script_name=s.script_name,
-        )
-        tests = invoke(
-            ReturnType(str),
-            *s.hooks(),
-            task=s.task(_prompts.WRITE_TESTS),
-            spec=spec,
-            script=script,
-            script_name=s.script_name,
-        )
+        script = run.write("write_script", spec=spec)
+        tests = run.write("write_tests", spec=spec, script=script)
         return Candidate(script=script, tests=tests)
 
     def repair(prev: Iteration) -> Callable[[], Candidate]:
-        def run() -> Candidate:
-            return invoke(
-                ReturnType(Candidate),
-                *s.hooks(),
-                task=s.task(_prompts.REPAIR + "\n\n" + _prompts.CANDIDATE_RULES),
-                spec=spec,
-                previous=prev.candidate,
-                report=prev.report,
-                script_name=s.script_name,
+        def go() -> Candidate:
+            c, report = prev.candidate, prev.report
+            assert c is not None
+            tests = c.tests
+            if _tests_suspect(report, run.tests_name) or not tests.strip():
+                tests = run.write(
+                    "repair_tests",
+                    spec=spec,
+                    script=c.script,
+                    tests=c.tests,
+                    report=report,
+                )
+            script = run.write(
+                "repair_script", spec=spec, script=c.script, tests=tests, report=report
             )
+            return Candidate(script=script, tests=tests)
 
-        return run
+        return go
 
-    with s.ambient():
-        while len(history) < s.max_iterations:
+    with run.ambient():
+        while len(history) < run.max_iterations:
             prev = _last_checked(history)
-            if prev is None:
-                it, stop = _step(s, history, "generate", first)
-            else:
-                it, stop = _step(s, history, "repair", repair(prev))
+            it, stop = _step(
+                run,
+                history,
+                "generate" if prev is None else "repair",
+                first if prev is None else repair(prev),
+            )
             if stop:
-                return _finish(s, history, stop, history[-1].error)
+                return _finish(run, history, stop, history[-1].error)
             if it is not None and it.passed:
-                return _finish(s, history, "passed")
-    return _finish(s, history, "max_iterations")
+                return _finish(run, history, "passed")
+    return _finish(run, history, "max_iterations")
 
 
 def improve(
@@ -375,8 +507,9 @@ def improve(
     script_name: str = "script.py",
     tests_name: str | None = None,
     llm: BaseLLM | None = None,
+    mode: Mode = "auto",
     max_iterations: int = 5,
-    max_agent_turns: int | None = 15,
+    max_agent_turns: int | None = DEFAULT_MAX_AGENT_TURNS,
     cost_budget: float | None = None,
     calls_budget: int | None = None,
     timeout: float = 60.0,
@@ -396,14 +529,16 @@ def improve(
     characterization tests that pin the script's current behavior ("baseline" iterations,
     repaired until they pass against the original), then locks those.
 
-    Other arguments are as for :func:`generate`. ``result.files()`` lists what to write
-    back: the improved script, the extra tests, and generated locked tests if any.
+    ``result.files()`` lists what to write back: the improved script, the extra tests, and
+    generated locked tests if any.
+    __COMMON__
     """
     module = Path(script_name).stem
-    s = _Settings(
+    run = _Run(
         script_name=script_name,
         constraints=constraints or Constraints(),
         llm=llm,
+        mode=mode,
         max_iterations=max_iterations,
         max_agent_turns=max_agent_turns,
         cost_budget=cost_budget,
@@ -417,95 +552,112 @@ def improve(
         on_iteration=on_iteration,
     )
     locked_name = tests_name or f"test_{module}.py"
-    s.tests_name = f"test_{module}_extra.py"
+    extra_name = f"test_{module}_extra.py"
     history: list[Iteration] = []
     generated_locked: dict[str, str] = {}
 
-    with s.ambient():
+    with run.ambient():
         if tests is None:
             # Baseline: the original script is fixed; only the tests may change. While
             # building them, they are the candidate's own tests (nothing is locked yet).
-            s.tests_name = locked_name
+            run.tests_name = locked_name
 
             def characterize() -> Candidate:
-                t = invoke(
-                    ReturnType(str),
-                    *s.hooks(),
-                    task=s.task(_prompts.CHARACTERIZE),
-                    script=script,
-                    script_name=script_name,
+                return Candidate(
+                    script=script, tests=run.write("characterize", script=script)
                 )
-                return Candidate(script=script, tests=t)
 
             def fix_tests(prev: Iteration) -> Callable[[], Candidate]:
-                def run() -> Candidate:
-                    c = invoke(
-                        ReturnType(Candidate),
-                        *s.hooks(),
-                        task=s.task(
-                            _prompts.FIX_TESTS_ONLY + "\n\n" + _prompts.CANDIDATE_RULES
-                        ),
-                        previous=prev.candidate,
+                def go() -> Candidate:
+                    assert prev.candidate is not None
+                    fixed = run.write(
+                        "fix_characterization",
+                        script=script,
+                        tests=prev.candidate.tests,
                         report=prev.report,
-                        script_name=script_name,
                     )
-                    return Candidate(script=script, tests=c.tests, notes=c.notes)
+                    return Candidate(script=script, tests=fixed)
 
-                return run
+                return go
 
             while True:
-                if len(history) >= s.max_iterations:
+                if len(history) >= run.max_iterations:
                     return _finish(
-                        s,
+                        run,
                         history,
                         "max_iterations",
                         "could not write passing characterization tests",
                     )
                 prev = _last_checked(history)
                 it, stop = _step(
-                    s,
+                    run,
                     history,
                     "baseline",
                     characterize if prev is None else fix_tests(prev),
                 )
                 if stop:
-                    return _finish(s, history, stop, history[-1].error)
+                    return _finish(run, history, stop, history[-1].error)
                 if it is not None and it.passed:
-                    tests = it.candidate.tests  # type: ignore[union-attr]
+                    assert it.candidate is not None
+                    tests = it.candidate.tests
                     generated_locked = {locked_name: tests}
                     break
-            s.tests_name = f"test_{module}_extra.py"
 
-        s.locked = {locked_name: tests}
-        current = Candidate(script=script, tests="")
+        run.tests_name = extra_name
+        run.locked = {locked_name: tests}
         improve_start = len(history)
 
-        def attempt(
-            cur: Candidate, report: RunReport | None
-        ) -> Callable[[], Candidate]:
-            def run() -> Candidate:
-                return invoke(
-                    ReturnType(Candidate),
-                    *s.hooks(),
-                    task=s.task(_prompts.IMPROVE + "\n\n" + _prompts.CANDIDATE_RULES),
-                    goal=goal,
-                    current=cur,
-                    locked_tests=tests,
-                    report=report,
-                    script_name=script_name,
-                )
-
-            return run
-
-        while len(history) < s.max_iterations:
-            prev = _last_checked(history[improve_start:])
-            cur, report = (
-                (current, None) if prev is None else (prev.candidate, prev.report)
+        def first() -> Candidate:
+            new = run.write(
+                "improve_script", goal=goal, script=script, locked_tests=tests
             )
-            phase: Phase = "improve" if prev is None else "repair"
-            it, stop = _step(s, history, phase, attempt(cur, report))  # type: ignore[arg-type]
+            extra = run.write(
+                "improve_tests", goal=goal, script=new, locked_tests=tests
+            )
+            return Candidate(script=new, tests=extra)
+
+        def repair(prev: Iteration) -> Callable[[], Candidate]:
+            def go() -> Candidate:
+                c, report = prev.candidate, prev.report
+                assert c is not None
+                extra = c.tests
+                if _tests_suspect(report, run.tests_name):
+                    extra = run.write(
+                        "improve_tests",
+                        goal=goal,
+                        script=c.script,
+                        locked_tests=tests,
+                        extra_tests=c.tests or None,
+                        report=report,
+                    )
+                new = run.write(
+                    "improve_script",
+                    goal=goal,
+                    script=c.script,
+                    locked_tests=tests,
+                    extra_tests=extra or None,
+                    report=report,
+                )
+                return Candidate(script=new, tests=extra)
+
+            return go
+
+        while len(history) < run.max_iterations:
+            prev = _last_checked(history[improve_start:])
+            it, stop = _step(
+                run,
+                history,
+                "improve" if prev is None else "repair",
+                first if prev is None else repair(prev),
+            )
             if stop:
-                return _finish(s, history, stop, history[-1].error, generated_locked)
+                return _finish(run, history, stop, history[-1].error, generated_locked)
             if it is not None and it.passed:
-                return _finish(s, history, "passed", generated_locked=generated_locked)
-    return _finish(s, history, "max_iterations", generated_locked=generated_locked)
+                return _finish(
+                    run, history, "passed", generated_locked=generated_locked
+                )
+    return _finish(run, history, "max_iterations", generated_locked=generated_locked)
+
+
+for _fn in (generate, improve):
+    _fn.__doc__ = (_fn.__doc__ or "").replace("__COMMON__", _COMMON_DOC)

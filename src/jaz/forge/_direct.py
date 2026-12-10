@@ -1,0 +1,195 @@
+"""Direct mode: one plain chat completion per step, the file taken from a fenced block.
+
+Small and local models do poorly inside JAZ's agent REPL (they try to import, compile and
+test there, mangle backslashes in non-raw strings, and rarely ``return``). Direct mode skips
+the REPL: one chat message asks for the file in a single fenced ```python block, and
+:func:`extract_code` pulls it out tolerantly.
+"""
+
+from __future__ import annotations
+
+import functools
+import re
+from typing import TYPE_CHECKING, Any
+
+from ..exceptions import BudgetPoolExhaustedError
+from ..llm import BaseLLM, LLMResponse, ModelInfo, RetryPolicy
+from . import _prompts
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+_FENCE = re.compile(
+    r"^[ \t]*```[ \t]*([\w+.-]*)[^\n]*\n(.*?)(?:^[ \t]*```[ \t]*$|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+_PY_TAGS = {"python", "py", "python3", "py3"}
+
+
+class NoCodeError(ValueError):
+    """The model's reply held no usable code."""
+
+
+def _code_lines(code: str) -> int:
+    return sum(
+        1 for ln in code.splitlines() if ln.strip() and not ln.strip().startswith("#")
+    )
+
+
+def _compiles(code: str) -> bool:
+    try:
+        compile(code, "<reply>", "exec", dont_inherit=True)
+    except (SyntaxError, ValueError):
+        return False
+    return True
+
+
+def _strip_prose(text: str) -> str:
+    """Drop leading prose lines from an unfenced reply until the rest compiles."""
+    lines = text.splitlines()
+    for i in range(min(len(lines), 25)):
+        rest = "\n".join(lines[i:]).strip()
+        if rest and _compiles(rest):
+            return rest
+    return text.strip()
+
+
+def extract_code(reply: str) -> str:
+    """The Python source in a model reply.
+
+    Takes the largest fenced block tagged ``python``/``py``; failing that the largest
+    untagged block; failing that any fenced block (a ```text block is better than nothing
+    only if it is all there is); an unterminated final fence counts (a reply cut off at the
+    token limit). With no fence at all the whole reply is used, minus leading prose lines if
+    that makes it compile. Raises :class:`NoCodeError` on an empty result.
+    """
+    blocks = [(lang.lower(), body.strip("\n")) for lang, body in _FENCE.findall(reply)]
+    blocks = [(lang, body) for lang, body in blocks if body.strip()]
+    chosen = ""
+    for accept in (
+        lambda lang: lang in _PY_TAGS,
+        lambda lang: lang == "",
+        lambda lang: True,
+    ):
+        pool = [body for lang, body in blocks if accept(lang)]
+        if pool:
+            chosen = max(pool, key=lambda b: (_code_lines(b), len(b)))
+            break
+    if not chosen:
+        chosen = _strip_prose(reply) if "```" not in reply else ""
+    if not chosen.strip():
+        raise NoCodeError("the model's reply contained no code")
+    return chosen.rstrip() + "\n"
+
+
+def is_empty_tests(code: str) -> bool:
+    """Whether ``code`` is only comments (the ``# no new tests`` answer)."""
+    return _code_lines(code) == 0
+
+
+def render_messages(kind: str, inputs: Mapping[str, object]) -> list[dict[str, str]]:
+    """The chat messages for one direct step: the task text, then each input as a section."""
+    parts = [_prompts.TASKS[kind]]
+    for name, value in inputs.items():
+        if value is None:
+            continue
+        text = str(value).rstrip()
+        parts.append(f"## `{name}`\n\n{text if text else '(empty)'}")
+    parts.append(_prompts.DIRECT_RULES)
+    system = (
+        "You are a careful senior Python engineer. You write complete, correct files and "
+        "answer in the exact format requested."
+    )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "\n\n".join(parts)},
+    ]
+
+
+class Meter(BaseLLM):
+    """Wraps a backend to count its calls and cost across agent and direct steps.
+
+    Lets one budget cover both modes: each agent step gets a ``BudgetPool`` of what is left,
+    and direct steps check it before each call. Shared state, so ``deepcopy`` returns self
+    (``ConfigOverride`` deep-copies the config it derives).
+    """
+
+    def __init__(
+        self,
+        inner: BaseLLM,
+        *,
+        calls_budget: int | None = None,
+        cost_budget: float | None = None,
+    ) -> None:
+        super().__init__(retry_policy=RetryPolicy(max_retries=0))
+        self.inner = inner
+        self.calls = 0
+        self.cost = 0.0
+        self.calls_budget = calls_budget
+        self.cost_budget = cost_budget
+        self.extra_message_keys = inner.extra_message_keys  # type: ignore[misc]
+
+    def __repr__(self) -> str:
+        return f"Meter({self.inner!r})"
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Meter:
+        return self
+
+    @functools.cached_property
+    def model_info(self) -> ModelInfo:
+        return self.inner.model_info
+
+    def remaining_calls(self) -> int | None:
+        return None if self.calls_budget is None else self.calls_budget - self.calls
+
+    def remaining_cost(self) -> float | None:
+        return None if self.cost_budget is None else self.cost_budget - self.cost
+
+    def exhausted(self) -> str | None:
+        rc, rcost = self.remaining_calls(), self.remaining_cost()
+        if rc is not None and rc <= 0:
+            return f"LLM calls budget exhausted: {self.calls} calls made, budget was {self.calls_budget}"
+        if rcost is not None and rcost <= 0:
+            return f"LLM cost budget exhausted: ${self.cost:.4f} spent, budget was ${self.cost_budget}"
+        return None
+
+    def _tally(self, response: LLMResponse) -> LLMResponse:
+        self.cost += response.cost_usd or 0.0
+        return response
+
+    def complete(self, messages: list[Any]) -> LLMResponse:
+        self.calls += 1
+        return self._tally(self.inner._complete_with_retry(messages))
+
+    async def acomplete(self, messages: list[Any]) -> LLMResponse:
+        self.calls += 1
+        return self._tally(await self.inner._acomplete_with_retry(messages))
+
+    def direct(self, messages: list[dict[str, str]]) -> str:
+        """One budget-checked chat completion; returns the reply text."""
+        reason = self.exhausted()
+        if reason:
+            raise BudgetPoolExhaustedError(reason)
+        return self.complete(messages).content or ""
+
+
+LOCAL_PREFIXES = (
+    "ollama/",
+    "ollama_chat/",
+    "lm_studio/",
+    "hosted_vllm/",
+    "llamafile/",
+    "vllm/",
+)
+
+
+def looks_local(llm: BaseLLM) -> bool:
+    """Heuristic for "small/local model": a custom ``api_base``/``base_url``, a local
+    provider route (``ollama/…``, ``lm_studio/…``, ``hosted_vllm/…``) or the SGLang backend."""
+    params = getattr(llm, "_query_params", None) or {}
+    if params.get("api_base") or params.get("base_url"):
+        return True
+    model = str(getattr(llm, "_model", "") or llm.model_info.name or "")
+    if model.startswith(LOCAL_PREFIXES):
+        return True
+    return type(llm).__name__ == "SGLangLLM"

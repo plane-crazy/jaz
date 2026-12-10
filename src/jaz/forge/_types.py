@@ -178,6 +178,8 @@ class Iteration:
     report: RunReport | None
     error: str | None = None
     duration_s: float = 0.0
+    #: How the model was driven this round: ``"agent"`` (a JAZ invoke) or ``"direct"``.
+    mode: str = "agent"
 
     @property
     def passed(self) -> bool:
@@ -203,6 +205,10 @@ class ForgeResult:
     #: improve mode without your own tests, the characterization tests written for the
     #: original script, which every later candidate had to keep passing.
     generated_locked_tests: dict[str, str] = field(default_factory=dict)
+    #: Plain-words advice when something went wrong with the model (e.g. "try --mode direct").
+    hints: list[str] = field(default_factory=list)
+    #: ``SyntaxWarning`` texts raised by the model's own REPL code, kept off the terminal.
+    repl_warnings: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.tests_name:
@@ -234,9 +240,12 @@ class ForgeResult:
                 outcome = "all checks passed"
             else:
                 outcome = "failed: " + ", ".join(c.name for c in it.report.failed)
-            lines.append(f"  #{it.index} {it.phase}: {outcome} ({it.duration_s:.1f}s)")
+            lines.append(
+                f"  #{it.index} {it.phase} [{it.mode}]: {outcome} ({it.duration_s:.1f}s)"
+            )
         if self.error:
             lines.append(f"error: {self.error}")
+        lines.extend(f"hint: {h}" for h in self.hints)
         return "\n".join(lines)
 
     def save_history(self, directory: str | Path) -> Path:
@@ -262,6 +271,7 @@ class ForgeResult:
         record = {
             "status": self.status,
             "error": self.error,
+            "hints": self.hints,
             "script_name": self.script_name,
             "iterations": [asdict(it) for it in self.iterations],
         }
