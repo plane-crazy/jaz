@@ -16,9 +16,9 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from ._forge import generate, improve
+from ._forge import DEFAULT_MAX_AGENT_TURNS, generate, improve
 from ._runner import run_checks
 from ._types import Constraints, ForgeResult, Iteration
 
@@ -33,7 +33,9 @@ _WARNING = (
 )
 
 
-def _build_llm(model: str | None, api_base: str | None) -> BaseLLM:
+def _build_llm(
+    model: str | None, api_base: str | None, llm_timeout: float | None = None
+) -> BaseLLM:
     model = model or os.environ.get("JAZ_FORGE_MODEL")
     if not model:
         raise SystemExit(
@@ -46,9 +48,12 @@ def _build_llm(model: str | None, api_base: str | None) -> BaseLLM:
         return GitHubCopilotLLM(model=model.removeprefix("copilot:"))
     from ..llm import LiteLLM
 
+    params: dict[str, Any] = {}
     if api_base:
-        return LiteLLM(model=model, api_base=api_base)
-    return LiteLLM(model=model)
+        params["api_base"] = api_base
+    if llm_timeout:
+        params["timeout"] = llm_timeout
+    return LiteLLM(model=model, **params)
 
 
 def _add_common(p: argparse.ArgumentParser) -> None:
@@ -81,12 +86,29 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         help="argument for the smoke run `python script.py ARG...` (repeatable)",
     )
     p.add_argument("--notes", default="", help="other requirements, in plain words")
+    p.add_argument(
+        "--mode",
+        choices=["auto", "agent", "direct"],
+        default="auto",
+        help="how the model is driven: agent = a JAZ invoke per step; direct = one plain "
+        "chat completion per step with the file taken from a fenced code block (for "
+        "small/local models); auto (default) = direct for --api-base and "
+        "ollama/lm_studio/hosted_vllm routes, agent otherwise, falling back to direct if "
+        "the agent REPL fails",
+    )
+    p.add_argument(
+        "--llm-timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="timeout of each LLM request (useful with slow local models)",
+    )
     p.add_argument("--max-iterations", type=int, default=5)
     p.add_argument(
         "--max-turns",
         type=int,
-        default=15,
-        help="max agent turns per model step (0 = unlimited)",
+        default=DEFAULT_MAX_AGENT_TURNS,
+        help="max agent turns per model step, agent mode only (0 = unlimited)",
     )
     p.add_argument(
         "--max-cost", type=float, default=None, help="USD budget for the whole run"
@@ -143,7 +165,8 @@ def _progress(quiet: bool):
         else:
             line = "no candidate"
         print(
-            f"[{it.index}] {it.phase}: {line} ({it.duration_s:.1f}s)", file=sys.stderr
+            f"[{it.index}] {it.phase} ({it.mode}): {line} ({it.duration_s:.1f}s)",
+            file=sys.stderr,
         )
 
     return show
@@ -160,6 +183,12 @@ def _report(result: ForgeResult, args: argparse.Namespace) -> None:
     if args.history_dir:
         print(f"history: {result.save_history(args.history_dir)}", file=sys.stderr)
     print(result.summary(), file=sys.stderr)
+    if result.repl_warnings:
+        print(
+            f"({len(result.repl_warnings)} SyntaxWarning(s) from the model's REPL code "
+            "were suppressed)",
+            file=sys.stderr,
+        )
     last = next((it for it in reversed(result.iterations) if it.report), None)
     if not result.passed and last is not None and not args.quiet:
         print("\nlast report:\n" + str(last.report), file=sys.stderr)
@@ -168,6 +197,7 @@ def _report(result: ForgeResult, args: argparse.Namespace) -> None:
 def _common_kwargs(args: argparse.Namespace, llm: BaseLLM) -> dict:
     return {
         "constraints": _constraints(args),
+        "mode": args.mode,
         "llm": llm,
         "max_iterations": args.max_iterations,
         "max_agent_turns": args.max_turns or None,
@@ -191,7 +221,7 @@ def _cmd_generate(args: argparse.Namespace, llm: BaseLLM | None) -> int:
     if not spec:
         raise SystemExit("jaz-forge generate: give a spec, or --spec-file")
     out = Path(args.output)
-    llm = llm or _build_llm(args.model, args.api_base)
+    llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout)
     print(_WARNING, file=sys.stderr)
     result = generate(spec, script_name=out.name, **_common_kwargs(args, llm))
     _report(result, args)
@@ -215,7 +245,7 @@ def _cmd_improve(args: argparse.Namespace, llm: BaseLLM | None) -> int:
             "jaz-forge improve: -o must keep the script's file name "
             "(the tests import it by module name); use another directory"
         )
-    llm = llm or _build_llm(args.model, args.api_base)
+    llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout)
     print(_WARNING, file=sys.stderr)
     result = improve(
         script,
