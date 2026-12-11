@@ -82,6 +82,7 @@ class _Run:
         timeout: float,
         run_script: bool,
         lint: bool,
+        strict_lint: bool,
         typecheck: bool,
         python: str | None,
         self_check: bool,
@@ -111,6 +112,7 @@ class _Run:
         self.timeout = timeout
         self.run_script = run_script
         self.lint = lint
+        self.strict_lint = strict_lint
         self.typecheck = typecheck
         self.python = python
         self.self_check = self_check
@@ -121,6 +123,7 @@ class _Run:
         self.pending_hint: str | None = None
         self.hints: list[str] = []
         self.repl_warnings: list[str] = []
+        self.replies: list[str] = []
 
     # --- checks -----------------------------------------------------------------
 
@@ -135,6 +138,7 @@ class _Run:
             timeout=self.timeout,
             run_script=self.run_script,
             lint=self.lint,
+            strict_lint=self.strict_lint,
             typecheck=self.typecheck,
             python=self.python,
         )
@@ -192,7 +196,9 @@ class _Run:
                 **inputs,
             },
         )
-        code = extract_code(self.meter.direct(messages))
+        reply = self.meter.direct(messages)
+        self.replies.append(reply)
+        code = extract_code(reply)
         return "" if kind == "improve_tests" and is_empty_tests(code) else code
 
     def _write_agent(self, kind: str, inputs: dict[str, object]) -> str:
@@ -298,7 +304,9 @@ def _record(
         error=error,
         duration_s=time.monotonic() - start,
         mode=mode,
+        replies=run.replies,
     )
+    run.replies = []
     history.append(it)
     if run.on_iteration is not None:
         run.on_iteration(it)
@@ -320,10 +328,12 @@ def _finish(
     produced = [
         it for it in history if it.candidate is not None and it.phase != "baseline"
     ]
+    best = None
     if passed:
         candidate = passed[-1].candidate
     elif produced:
-        candidate = produced[-1].candidate
+        best = _best(produced)
+        candidate = best.candidate if best is not None else produced[-1].candidate
     else:
         candidate = None
     return ForgeResult(
@@ -336,6 +346,7 @@ def _finish(
         generated_locked_tests=generated_locked or {},
         hints=list(run.hints),
         repl_warnings=list(run.repl_warnings),
+        best_index=best.index if best is not None else None,
     )
 
 
@@ -365,11 +376,32 @@ def _step(
     return _record(run, history, phase, start, mode, candidate, report), None
 
 
-def _last_checked(history: list[Iteration]) -> Iteration | None:
-    for it in reversed(history):
-        if it.candidate is not None and it.report is not None:
-            return it
-    return None
+def _best(history: list[Iteration]) -> Iteration | None:
+    """The checked candidate with the lowest ``RunReport.score``; ties go to the latest.
+
+    Repairs start from this one, not from the latest: a round that regressed (say, to a
+    syntax error) is dropped instead of being built on.
+    """
+    best: Iteration | None = None
+    for it in history:
+        if it.candidate is None or it.report is None:
+            continue
+        if best is None or it.report.score <= best.report.score:  # type: ignore[union-attr]
+            best = it
+    return best
+
+
+def _regression_note(history: list[Iteration], base: Iteration) -> str | None:
+    """Tell the model when it is repairing an earlier attempt, not the latest one."""
+    latest = next((it for it in reversed(history) if it.candidate and it.report), None)
+    if latest is None or latest is base:
+        return None
+    return (
+        f"Attempt #{latest.index} made things worse ({latest.report.score} vs "  # type: ignore[union-attr]
+        f"{base.report.score}; its failures: "  # type: ignore[union-attr]
+        + ", ".join(c.name for c in latest.report.failed)  # type: ignore[union-attr]
+        + f") and was discarded. You are fixing attempt #{base.index}, shown here."
+    )
 
 
 def _tests_suspect(report: RunReport | None, tests_name: str) -> bool:
@@ -398,7 +430,9 @@ _COMMON_DOC = """
         calls_budget: LLM-call ceiling for the whole run, both modes.
         timeout: Seconds per subprocess (smoke run, pytest, ruff, mypy).
         run_script: Whether to smoke-run the script.
-        lint: Run ruff when it is installed. ``typecheck``: run mypy when installed.
+        lint: Run ruff when it is installed; its findings are *advisory* (reported to the
+            model, not failures) except real errors (``E9,F63,F7,F82``). ``strict_lint``: any
+            finding fails the check. ``typecheck``: run mypy when installed.
         python: Interpreter for the checks (needs pytest); default this one.
         self_check: Agent mode: give the agent a ``run_checks(script, tests)`` tool.
         on_iteration: Called with each :class:`Iteration` as it is recorded.
@@ -419,6 +453,7 @@ def generate(
     timeout: float = 60.0,
     run_script: bool = True,
     lint: bool = True,
+    strict_lint: bool = False,
     typecheck: bool = False,
     python: str | None = None,
     self_check: bool = False,
@@ -450,6 +485,7 @@ def generate(
         timeout=timeout,
         run_script=run_script,
         lint=lint,
+        strict_lint=strict_lint,
         typecheck=typecheck,
         python=python,
         self_check=self_check,
@@ -476,7 +512,12 @@ def generate(
                     report=report,
                 )
             script = run.write(
-                "repair_script", spec=spec, script=c.script, tests=tests, report=report
+                "repair_script",
+                spec=spec,
+                script=c.script,
+                tests=tests,
+                report=report,
+                note=_regression_note(history, prev),
             )
             return Candidate(script=script, tests=tests)
 
@@ -484,7 +525,7 @@ def generate(
 
     with run.ambient():
         while len(history) < run.max_iterations:
-            prev = _last_checked(history)
+            prev = _best(history)
             it, stop = _step(
                 run,
                 history,
@@ -515,6 +556,7 @@ def improve(
     timeout: float = 60.0,
     run_script: bool = True,
     lint: bool = True,
+    strict_lint: bool = False,
     typecheck: bool = False,
     python: str | None = None,
     self_check: bool = False,
@@ -546,6 +588,7 @@ def improve(
         timeout=timeout,
         run_script=run_script,
         lint=lint,
+        strict_lint=strict_lint,
         typecheck=typecheck,
         python=python,
         self_check=self_check,
@@ -588,7 +631,7 @@ def improve(
                         "max_iterations",
                         "could not write passing characterization tests",
                     )
-                prev = _last_checked(history)
+                prev = _best(history)
                 it, stop = _step(
                     run,
                     history,
@@ -637,13 +680,14 @@ def improve(
                     locked_tests=tests,
                     extra_tests=extra or None,
                     report=report,
+                    note=_regression_note(history, prev),
                 )
                 return Candidate(script=new, tests=extra)
 
             return go
 
         while len(history) < run.max_iterations:
-            prev = _last_checked(history[improve_start:])
+            prev = _best(history[improve_start:])
             it, stop = _step(
                 run,
                 history,

@@ -122,6 +122,12 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--no-lint", action="store_true", help="skip ruff")
     p.add_argument(
+        "--strict-lint",
+        action="store_true",
+        help="fail the round on any ruff finding (default: lint is advisory, only real "
+        "errors such as undefined names fail)",
+    )
+    p.add_argument(
         "--typecheck", action="store_true", help="also run mypy if installed"
     )
     p.add_argument(
@@ -147,7 +153,7 @@ def _constraints(args: argparse.Namespace) -> Constraints:
     return Constraints(
         python_version=args.python_version,
         allowed_dependencies=deps,
-        smoke_args=tuple(args.run_arg),
+        smoke_args=tuple(args.run_arg) if args.run_arg else None,
         notes=args.notes,
     )
 
@@ -206,6 +212,7 @@ def _common_kwargs(args: argparse.Namespace, llm: BaseLLM) -> dict:
         "timeout": args.timeout,
         "run_script": not args.no_run,
         "lint": not args.no_lint,
+        "strict_lint": args.strict_lint,
         "typecheck": args.typecheck,
         "self_check": args.self_check,
         "on_iteration": _progress(args.quiet),
@@ -277,6 +284,7 @@ def _cmd_check(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         timeout=args.timeout,
         run_script=not args.no_run,
         lint=not args.no_lint,
+        strict_lint=args.strict_lint,
         typecheck=args.typecheck,
     )
     print(report)

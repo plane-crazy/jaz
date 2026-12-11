@@ -42,7 +42,10 @@ Rules for the script:
 - One complete, runnable Python file named `script_name`: imports at the top, functions with
   type hints and docstrings, and an `if __name__ == "__main__":` entry point.
 - Importing it must have no side effects, so the tests can import it.
-- Respect every item in `constraints`.
+- Respect every item in `constraints`, in particular the "Smoke run" line: it says exactly
+  how the forge will start the script and that it must exit 0. Use argparse for command-line
+  arguments (the forge then runs it with `--help`), put the work in functions, and make
+  `main(argv=None)` testable.
 """.strip()
 
 _TEST_RULES = """
@@ -67,7 +70,8 @@ Write a pytest test module for `script`, which implements `spec`.
 `script` was written to implement `spec`; `tests` are its pytest tests; `report` is what
 happened when the forge ran them (syntax, imports, a smoke run of the script, pytest, and
 lint/type checks when enabled). Fix every failure in `report` by changing the SCRIPT.
-Return the complete corrected script, keeping everything that already worked.
+Return the complete corrected script, keeping everything that already worked. If `note` is
+given, read it: it says which attempt you are fixing.
 
 {_SCRIPT_RULES}
 """.strip(),
@@ -83,7 +87,7 @@ them unchanged. Never weaken a test just to make it pass.
 `locked_tests` are tests it must keep passing, unchanged; keep its public functions and
 command-line behavior compatible with them. If `report` is given, it is the result of the
 previous attempt (`script` is that attempt; `extra_tests` are the new tests written for it):
-fix every failure it lists. Return the complete new script.
+fix every failure it lists. If `note` is given, read it. Return the complete new script.
 
 {_SCRIPT_RULES}
 """.strip(),

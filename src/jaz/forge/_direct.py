@@ -74,6 +74,12 @@ def extract_code(reply: str) -> str:
         pool = [body for lang, body in blocks if accept(lang)]
         if pool:
             chosen = max(pool, key=lambda b: (_code_lines(b), len(b)))
+            if len(pool) > 1 and not _compiles(chosen):
+                # A file split over several blocks ("imports", then "main"): the largest
+                # block alone is broken, but the blocks in order may make one file.
+                joined = "\n\n".join(pool)
+                if _compiles(joined):
+                    chosen = joined
             break
     if not chosen:
         chosen = _strip_prose(reply) if "```" not in reply else ""
