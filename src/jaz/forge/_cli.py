@@ -33,8 +33,53 @@ _WARNING = (
 )
 
 
+#: Sent to a local OpenAI-compatible server that needs no key: the ``openai/`` route refuses to
+#: send a request without *some* key, even when the server ignores it.
+PLACEHOLDER_API_KEY = "local"
+
+
+def _provider_of(model: str) -> str | None:
+    """The LiteLLM provider a model id routes to (``openai/x`` -> ``openai``), or ``None``."""
+    try:
+        import litellm
+
+        return litellm.get_llm_provider(model=model)[1] or None
+    except Exception:  # noqa: BLE001 - unroutable: fall back to the prefix
+        return model.split("/", 1)[0] if "/" in model else None
+
+
+def _real_key_available(model: str) -> bool:
+    """Whether a real key exists for ``model``: an exported provider variable LiteLLM reads
+    (``OPENAI_API_KEY``, ``ANTHROPIC_API_KEY``, ...), or one stored by the console's ``/login``
+    in ``~/.jaz/credentials.json``. A placeholder must not be sent in either case: an explicit
+    ``api_key`` would take precedence over both."""
+    provider = _provider_of(model)
+    if not provider:
+        return False
+    try:
+        import litellm
+
+        routed = model if model.startswith(f"{provider}/") else f"{provider}/{model}"
+        if litellm.validate_environment(routed).get("keys_in_environment"):
+            return True
+    except Exception:  # noqa: BLE001 - fall back to the conventional variable name
+        if os.environ.get(f"{provider.upper()}_API_KEY"):
+            return True
+    if provider == "openai" and os.environ.get("OPENAI_API_KEY"):
+        return True
+    try:
+        from ..credentials import resolve_credential
+
+        return bool(resolve_credential(provider))
+    except Exception:  # noqa: BLE001 - unreadable store: treat as no stored key
+        return False
+
+
 def _build_llm(
-    model: str | None, api_base: str | None, llm_timeout: float | None = None
+    model: str | None,
+    api_base: str | None,
+    llm_timeout: float | None = None,
+    api_key: str | None = None,
 ) -> BaseLLM:
     model = model or os.environ.get("JAZ_FORGE_MODEL")
     if not model:
@@ -53,6 +98,11 @@ def _build_llm(
         params["api_base"] = api_base
     if llm_timeout:
         params["timeout"] = llm_timeout
+    if api_key:
+        params["api_key"] = api_key
+    elif api_base and not _real_key_available(model):
+        # Only for a custom endpoint, and only when nothing else supplies a key.
+        params["api_key"] = PLACEHOLDER_API_KEY
     return LiteLLM(model=model, **params)
 
 
@@ -63,6 +113,12 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         "default $JAZ_FORGE_MODEL",
     )
     p.add_argument("--api-base", help="base URL for an OpenAI-compatible/local server")
+    p.add_argument(
+        "--api-key",
+        help="API key for the model provider (default: the provider's environment variable, "
+        "then the key stored by the jaz console's /login). With --api-base and no key "
+        "anywhere, a placeholder is sent so local servers work without one",
+    )
     p.add_argument(
         "--python-version", help="target Python version told to the model, e.g. 3.12"
     )
@@ -228,7 +284,7 @@ def _cmd_generate(args: argparse.Namespace, llm: BaseLLM | None) -> int:
     if not spec:
         raise SystemExit("jaz-forge generate: give a spec, or --spec-file")
     out = Path(args.output)
-    llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout)
+    llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout, args.api_key)
     print(_WARNING, file=sys.stderr)
     result = generate(spec, script_name=out.name, **_common_kwargs(args, llm))
     _report(result, args)
@@ -252,7 +308,7 @@ def _cmd_improve(args: argparse.Namespace, llm: BaseLLM | None) -> int:
             "jaz-forge improve: -o must keep the script's file name "
             "(the tests import it by module name); use another directory"
         )
-    llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout)
+    llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout, args.api_key)
     print(_WARNING, file=sys.stderr)
     result = improve(
         script,
