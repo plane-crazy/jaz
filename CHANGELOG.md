@@ -23,6 +23,9 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   turn, which has two `user` messages.
 - `jaz-forge --api-key KEY`; with `--api-base` and no key on the command line, in the
   environment or in the `/login` store, a placeholder key is sent so local servers work.
+- `jaz-forge` shows a live ASCII progress line (spinner, iteration, current step, timer) on a
+  terminal, and plain phase lines when `stderr` is not one; `--no-progress` turns it off.
+  `generate` / `improve` take `on_phase=` for the same events.
 - forge: the smoke run uses `--help` for argparse scripts (or `--run-arg`) and reports the
   command, exit code and stderr; ruff is advisory unless `--strict-lint`; repairs start from
   the best-scoring candidate and a failed run returns that one; clearer `imports` messages;

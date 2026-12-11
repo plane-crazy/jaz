@@ -255,6 +255,30 @@ results are left untouched). It is on by default; `LiteLLM(..., normalize_messag
 sends the list exactly as the agent built it. Direct mode sends one system and one user message,
 so it never had the problem.
 
+## Live progress
+
+While a run is going, `jaz-forge` shows what it is doing on `stderr`, so a slow model call
+(20-120 s) or a check run is visibly underway:
+
+```
+/ [2/5] repairing script (after failed pytest) (direct)... 14.2s
+```
+
+The line is an ASCII spinner (`| / - \`), the iteration `i/max`, the current step
+(`generating script`, `generating tests`, `improving script`, `writing new tests`,
+`repairing script (after failed ...)`, `running checks (smoke|pytest|ruff|mypy)`), the mode
+and a live timer for the current step. It is redrawn about five times a second and wiped
+before each permanent result line, so the scrollback only holds the `[1] ...` results.
+
+It is drawn only when `stderr` is a terminal. When output is piped or redirected, each phase
+change is printed once as a plain line instead, with no `\r` frames. `--no-progress` (or
+`-q`) turns it off. Only plain ASCII is used, so Windows PowerShell with a legacy code page
+cannot fail on it.
+
+From Python, pass `on_phase=` to `generate` / `improve`: it receives a
+`jaz.forge.PhaseEvent(iteration, max_iterations, mode, label)` whenever the run moves to a
+new step.
+
 ## Example
 
 [`examples/forge_script.py`](../examples/forge_script.py) generates a word-frequency CLI.
