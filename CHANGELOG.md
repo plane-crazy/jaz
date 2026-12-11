@@ -23,6 +23,7 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   turn, which has two `user` messages.
 - `jaz-forge --api-key KEY`; with `--api-base` and no key on the command line, in the
   environment or in the `/login` store, a placeholder key is sent so local servers work.
+- forge: the default `max_iterations` / `--max-iterations` is 10 (was 5).
 - `jaz-forge` shows a live ASCII progress line (spinner, iteration, current step, timer) on a
   terminal, and plain phase lines when `stderr` is not one; `--no-progress` turns it off.
   `generate` / `improve` take `on_phase=` for the same events.

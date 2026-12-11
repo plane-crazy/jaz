@@ -121,7 +121,7 @@ def main() -> int:
         constraints=Constraints(python_version="3.12", allowed_dependencies=[]),
         llm=llm,
         mode="agent" if "--offline" in sys.argv else "auto",
-        max_iterations=5,
+        max_iterations=10,
         cost_budget=None if "--offline" in sys.argv else 1.00,
         on_iteration=lambda it: print(
             f"iteration {it.index} ({it.phase}):",

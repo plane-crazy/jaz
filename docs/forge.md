@@ -159,7 +159,7 @@ result = generate(
     "Usage: python wordfreq.py FILE [-n N]; with no FILE, print usage and exit 0.",
     script_name="wordfreq.py",
     constraints=Constraints(python_version="3.12", allowed_dependencies=[]),
-    max_iterations=5,      # first attempt included
+    max_iterations=10,      # first attempt included
     cost_budget=1.00,      # USD for the whole run (BudgetPool); or calls_budget=
     timeout=60,            # seconds per subprocess
 )

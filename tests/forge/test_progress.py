@@ -56,10 +56,10 @@ def test_generate_phase_events_in_order(fake):
     # round 2: repair tests, repair script, checks again
     assert labels[first_round_end + 1] == "repairing script (after failed pytest)"
     assert "running checks (pytest)" in labels[first_round_end + 2 :]
-    assert [(e.iteration, e.max_iterations) for e in events[:2]] == [(1, 5), (1, 5)]
+    assert [(e.iteration, e.max_iterations) for e in events[:2]] == [(1, 10), (1, 10)]
     assert events[first_round_end].iteration == 2
     assert {e.mode for e in events} == {"direct"}
-    assert str(events[0]) == "[1/5] generating script (direct)"
+    assert str(events[0]) == "[1/10] generating script (direct)"
 
 
 def test_generate_agent_mode_reports_agent(fake):

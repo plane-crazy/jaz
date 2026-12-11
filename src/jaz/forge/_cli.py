@@ -160,7 +160,7 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         metavar="SECONDS",
         help="timeout of each LLM request (useful with slow local models)",
     )
-    p.add_argument("--max-iterations", type=int, default=5)
+    p.add_argument("--max-iterations", type=int, default=10)
     p.add_argument(
         "--max-turns",
         type=int,

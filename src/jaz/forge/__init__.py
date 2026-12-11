@@ -13,7 +13,7 @@ back to the model until everything passes or a limit is reached::
     result = generate(
         "A CLI that counts word frequencies in a text file and prints the top N",
         constraints=Constraints(python_version="3.12", allowed_dependencies=[]),
-        max_iterations=5,
+        max_iterations=10,
         cost_budget=1.00,
     )
     print(result.summary())

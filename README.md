@@ -514,7 +514,7 @@ jaz-forge improve wordfreq.py --tests test_wordfreq.py --goal "Add a --min-lengt
 from jaz.forge import Constraints, generate
 
 result = generate("...spec...", constraints=Constraints(allowed_dependencies=[]),
-                  max_iterations=5, cost_budget=1.0)
+                  max_iterations=10, cost_budget=1.0)
 print(result.summary()); print(result.files().keys())
 ```
 
