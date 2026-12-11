@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
@@ -275,6 +275,7 @@ def run_checks(
     python: str | None = None,
     workdir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
+    on_check: Callable[[str], None] | None = None,
 ) -> RunReport:
     """Write the script and tests to a fresh directory and run every check on them.
 
@@ -308,6 +309,8 @@ def run_checks(
         workdir: Run in this directory and keep the files, instead of a temporary one.
         env: Base environment (default ``os.environ``); credential-looking variables are
             always removed.
+        on_check: Called with each check's name (``syntax``, ``imports``, ``smoke``,
+            ``pytest``, ``ruff``, ``mypy``) just before it runs; for progress display.
 
     Returns:
         A :class:`RunReport`; ``report.passed`` is true iff nothing failed.
@@ -335,6 +338,12 @@ def run_checks(
             name="syntax", passed=not syntax_errors, output="\n".join(syntax_errors)
         )
     )
+
+    def announce(check: str) -> None:
+        if on_check is not None:
+            on_check(check)
+
+    announce("syntax")
     later = ["smoke", "pytest", "ruff", "mypy"]
     if syntax_errors:
         report.checks.extend(
@@ -346,6 +355,7 @@ def run_checks(
         return report
 
     if constraints.allowed_dependencies is not None:
+        announce("imports")
         report.checks.append(
             _imports_check(
                 {script_name: script, **test_files},
@@ -363,6 +373,8 @@ def run_checks(
         run_env["PYTHONPATH"] = str(wd)
 
         if run_script:
+            announce("smoke")
+        if run_script:
             args = smoke_args_for(script, constraints)
             smoke = _run(
                 [python, script_name, *args],
@@ -377,6 +389,7 @@ def run_checks(
         else:
             report.checks.append(CheckResult(name="smoke", passed=True, skipped=True))
 
+        announce("pytest")
         pytest_result = _run(
             [
                 python,
@@ -405,6 +418,8 @@ def run_checks(
 
         files = [script_name, *test_files]
         ruff = _tool_command("ruff", python) if lint else None
+        if ruff:
+            announce("ruff")
         if ruff:
             base = [*ruff, "check", "--isolated", "--no-cache"]
             full = _run(
@@ -453,6 +468,8 @@ def run_checks(
             )
 
         mypy = _tool_command("mypy", python) if typecheck else None
+        if mypy:
+            announce("mypy")
         if mypy:
             report.checks.append(
                 _run(

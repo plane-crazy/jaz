@@ -24,12 +24,15 @@ feed the report back.
 
 from __future__ import annotations
 
+import logging
 import time
 import traceback
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+
+logger = logging.getLogger(__name__)
 
 from .._config import ConfigOverride, get_config
 from .._invoke import invoke
@@ -47,7 +50,15 @@ from ._direct import (
     render_messages,
 )
 from ._runner import run_checks
-from ._types import Candidate, Constraints, ForgeResult, Iteration, Phase, RunReport
+from ._types import (
+    Candidate,
+    Constraints,
+    ForgeResult,
+    Iteration,
+    Phase,
+    PhaseEvent,
+    RunReport,
+)
 
 if TYPE_CHECKING:
     from ..llm import BaseLLM
@@ -87,6 +98,7 @@ class _Run:
         python: str | None,
         self_check: bool,
         on_iteration: Callable[[Iteration], None] | None,
+        on_phase: Callable[[PhaseEvent], None] | None = None,
     ) -> None:
         if max_iterations < 1:
             raise ValueError(f"max_iterations must be >= 1, got {max_iterations}")
@@ -117,6 +129,9 @@ class _Run:
         self.python = python
         self.self_check = self_check
         self.on_iteration = on_iteration
+        self.on_phase = on_phase
+        self.iteration_now = 1
+        self.repair_failures: list[str] = []
         self.tests_name = f"test_{self.module}.py"
         self.locked: dict[str, str] = {}
         self.meter: Meter | None = None
@@ -127,7 +142,21 @@ class _Run:
 
     # --- checks -----------------------------------------------------------------
 
+    def phase(self, label: str) -> None:
+        """Tell ``on_phase`` what is happening now; a callback's own error never stops a run."""
+        if self.on_phase is None:
+            return
+        try:
+            self.on_phase(
+                PhaseEvent(
+                    self.iteration_now, self.max_iterations, self.mode_now, label
+                )
+            )
+        except Exception:  # progress display must not break the run
+            logger.debug("on_phase callback failed", exc_info=True)
+
     def check(self, candidate: Candidate) -> RunReport:
+        self.phase("running checks")
         return run_checks(
             candidate.script,
             candidate.tests,
@@ -141,6 +170,7 @@ class _Run:
             strict_lint=self.strict_lint,
             typecheck=self.typecheck,
             python=self.python,
+            on_check=lambda name: self.phase(f"running checks ({name})"),
         )
 
     def _self_check_tool(self) -> Callable[[str, str], RunReport]:
@@ -181,6 +211,10 @@ class _Run:
 
     def write(self, kind: str, **inputs: object) -> str:
         """Ask the model for one file (``kind`` names the task in ``_prompts.TASKS``)."""
+        label = _STEP_LABELS.get(kind, kind)
+        if kind.startswith(("repair", "fix_")) and self.repair_failures:
+            label += " (after failed " + ", ".join(self.repair_failures) + ")"
+        self.phase(label)
         inputs = {k: v for k, v in inputs.items() if v is not None}
         if self.mode_now == "direct":
             return self._write_direct(kind, inputs)
@@ -257,6 +291,18 @@ class _Run:
     def _hint(self, text: str) -> None:
         if text not in self.hints:
             self.hints.append(text)
+
+
+_STEP_LABELS = {
+    "write_script": "generating script",
+    "write_tests": "generating tests",
+    "repair_script": "repairing script",
+    "repair_tests": "repairing tests",
+    "improve_script": "improving script",
+    "improve_tests": "writing new tests",
+    "characterize": "writing characterization tests",
+    "fix_characterization": "repairing characterization tests",
+}
 
 
 def write_script(
@@ -356,6 +402,7 @@ def _step(
     """Run one model step plus checks. Returns (iteration, stop status or None)."""
     start = time.monotonic()
     mode = run.mode_now
+    run.iteration_now = len(history) + 1
     try:
         candidate = produce()
     except BudgetPoolExhaustedError as exc:
@@ -436,6 +483,9 @@ _COMMON_DOC = """
         python: Interpreter for the checks (needs pytest); default this one.
         self_check: Agent mode: give the agent a ``run_checks(script, tests)`` tool.
         on_iteration: Called with each :class:`Iteration` as it is recorded.
+        on_phase: Called with a :class:`PhaseEvent` whenever the run moves to a new step
+            (writing the script, writing tests, repairing, running a check), for live
+            progress display.
 """
 
 
@@ -458,6 +508,7 @@ def generate(
     python: str | None = None,
     self_check: bool = False,
     on_iteration: Callable[[Iteration], None] | None = None,
+    on_phase: Callable[[PhaseEvent], None] | None = None,
 ) -> ForgeResult:
     """Generate a script and its pytest tests from ``spec``, then repair until green.
 
@@ -490,6 +541,7 @@ def generate(
         python=python,
         self_check=self_check,
         on_iteration=on_iteration,
+        on_phase=on_phase,
     )
     history: list[Iteration] = []
 
@@ -501,6 +553,7 @@ def generate(
     def repair(prev: Iteration) -> Callable[[], Candidate]:
         def go() -> Candidate:
             c, report = prev.candidate, prev.report
+            run.repair_failures = [c.name for c in report.failed] if report else []
             assert c is not None
             tests = c.tests
             if _tests_suspect(report, run.tests_name) or not tests.strip():
@@ -561,6 +614,7 @@ def improve(
     python: str | None = None,
     self_check: bool = False,
     on_iteration: Callable[[Iteration], None] | None = None,
+    on_phase: Callable[[PhaseEvent], None] | None = None,
 ) -> ForgeResult:
     """Improve an existing script toward ``goal`` while its tests stay green.
 
@@ -593,6 +647,7 @@ def improve(
         python=python,
         self_check=self_check,
         on_iteration=on_iteration,
+        on_phase=on_phase,
     )
     locked_name = tests_name or f"test_{module}.py"
     extra_name = f"test_{module}_extra.py"
@@ -613,6 +668,9 @@ def improve(
             def fix_tests(prev: Iteration) -> Callable[[], Candidate]:
                 def go() -> Candidate:
                     assert prev.candidate is not None
+                    run.repair_failures = (
+                        [c.name for c in prev.report.failed] if prev.report else []
+                    )
                     fixed = run.write(
                         "fix_characterization",
                         script=script,
@@ -662,6 +720,7 @@ def improve(
         def repair(prev: Iteration) -> Callable[[], Candidate]:
             def go() -> Candidate:
                 c, report = prev.candidate, prev.report
+                run.repair_failures = [c.name for c in report.failed] if report else []
                 assert c is not None
                 extra = c.tests
                 if _tests_suspect(report, run.tests_name):

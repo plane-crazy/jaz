@@ -346,3 +346,21 @@ class ForgeResult:
             json.dumps(record, indent=2), encoding="utf-8"
         )
         return root
+
+
+@dataclass(frozen=True)
+class PhaseEvent:
+    """What a forge run is doing right now, sent to ``on_phase`` as it changes.
+
+    ``iteration`` is 1-based and ``max_iterations`` the run's limit; ``mode`` is ``"agent"``
+    or ``"direct"``; ``label`` is a short human phrase such as ``"generating script"``,
+    ``"repairing script"`` or ``"running checks (pytest)"``.
+    """
+
+    iteration: int
+    max_iterations: int
+    mode: str
+    label: str
+
+    def __str__(self) -> str:
+        return f"[{self.iteration}/{self.max_iterations}] {self.label} ({self.mode})"

@@ -40,6 +40,7 @@ from ._types import (
     Constraints,
     ForgeResult,
     Iteration,
+    PhaseEvent,
     RunReport,
 )
 
@@ -49,6 +50,7 @@ __all__ = [
     "Constraints",
     "ForgeResult",
     "Iteration",
+    "PhaseEvent",
     "RunReport",
     "generate",
     "improve",
