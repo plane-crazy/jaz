@@ -67,8 +67,16 @@ def scrubbed_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
 
 
 def _run(
-    cmd: Sequence[str], *, cwd: Path, timeout: float, env: Mapping[str, str], name: str
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    timeout: float,
+    env: Mapping[str, str],
+    name: str,
+    describe: str | None = None,
 ) -> CheckResult:
+    """Run ``cmd``; with ``describe`` (the smoke run) keep stdout and stderr apart and report
+    the command, its exit code and both streams, so the model can see exactly what happened."""
     start = time.monotonic()
     posix = os.name == "posix"
     proc = subprocess.Popen(
@@ -77,15 +85,16 @@ def _run(
         env=dict(env),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE if describe else subprocess.STDOUT,
         text=True,
         encoding="utf-8",
         errors="replace",
         # Its own session so a timeout can kill the script's children too.
         start_new_session=posix,
     )
+    timed_out = False
     try:
-        out, _ = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         if posix:
             try:
@@ -94,21 +103,76 @@ def _run(
                 pass
         else:  # pragma: no cover - Windows
             proc.kill()
-        out, _ = proc.communicate()
-        return CheckResult(
-            name=name,
-            passed=False,
-            output=(out or "") + f"\n[killed after {timeout:g}s timeout]",
-            returncode=None,
-            duration_s=time.monotonic() - start,
-            timed_out=True,
+        out, err = proc.communicate()
+        timed_out = True
+    out, err = out or "", err or ""
+    if describe:
+        status = (
+            f"killed after {timeout:g}s timeout"
+            if timed_out
+            else (f"exit code: {proc.returncode}")
         )
+        parts = [f"command: {describe}", status]
+        if out.strip():
+            parts += ["--- stdout ---", out.rstrip()]
+        if err.strip():
+            parts += ["--- stderr ---", err.rstrip()]
+        if not out.strip() and not err.strip():
+            parts.append("(no output)")
+        out = "\n".join(parts)
+    elif timed_out:
+        out += f"\n[killed after {timeout:g}s timeout]"
     return CheckResult(
         name=name,
-        passed=proc.returncode == 0,
-        output=out or "",
-        returncode=proc.returncode,
+        passed=not timed_out and proc.returncode == 0,
+        output=out,
+        returncode=None if timed_out else proc.returncode,
         duration_s=time.monotonic() - start,
+        timed_out=timed_out,
+    )
+
+
+# Ruff rules that mean the code is broken, not merely untidy: syntax errors (E9), invalid
+# comparisons/assertions (F63), syntax-type pyflakes (F7) and undefined names (F82).
+_LINT_ERRORS = "E9,F63,F7,F82"
+_ARG_LIBS = {"argparse", "optparse", "click", "typer", "fire", "docopt"}
+
+
+def smoke_args_for(script: str, constraints: Constraints) -> list[str]:
+    """The arguments of the smoke run.
+
+    Explicit ``constraints.smoke_args`` win. Otherwise ``["--help"]`` if the script imports an
+    argument-parsing library (a CLI that requires a FILE exits 2 when run bare, which says
+    nothing about whether it works; ``--help`` exits 0 for any argparse program), and ``[]``
+    (a bare run) if not.
+    """
+    if constraints.smoke_args is not None:
+        return list(constraints.smoke_args)
+    try:
+        if _top_level_imports(script) & _ARG_LIBS:
+            return ["--help"]
+    except SyntaxError:
+        pass
+    return []
+
+
+def _smoke_advice(
+    constraints: Constraints, args: list[str], result: CheckResult
+) -> str:
+    if result.passed:
+        return ""
+    if constraints.smoke_args is not None:
+        return "\nThe smoke arguments were fixed by the caller; make the script exit 0 for them."
+    if not args:
+        return (
+            "\nThe smoke run passes NO arguments and the script did not exit 0. If it needs "
+            "arguments, print usage and exit 0 when none are given, or use argparse (then the "
+            "smoke run is `--help`). It must not wait for input."
+        )
+    return (
+        "\nThe smoke run is `--help` (the script uses argparse). It must exit 0: keep "
+        "argparse's default -h/--help working and build the parser before doing any work "
+        "or reading any file."
     )
 
 
@@ -122,14 +186,19 @@ def _tool_command(module: str, python: str) -> list[str] | None:
     return None
 
 
-def _top_level_imports(source: str) -> set[str]:
-    names: set[str] = set()
+def _import_sites(source: str) -> list[tuple[str, int]]:
+    """``(top-level module, line)`` for every import in ``source``."""
+    sites: list[tuple[str, int]] = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
-            names.update(alias.name.split(".")[0] for alias in node.names)
+            sites += [(a.name.split(".")[0], node.lineno) for a in node.names]
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            names.add(node.module.split(".")[0])
-    return names
+            sites.append((node.module.split(".")[0], node.lineno))
+    return sites
+
+
+def _top_level_imports(source: str) -> set[str]:
+    return {mod for mod, _ in _import_sites(source)}
 
 
 def _allowed_import_names(dists: Sequence[str]) -> set[str]:
@@ -145,6 +214,7 @@ def _imports_check(
     files: Mapping[str, str],
     allowed_dependencies: Sequence[str],
     local_modules: set[str],
+    script_module: str,
 ) -> CheckResult:
     allowed = (
         _allowed_import_names(allowed_dependencies)
@@ -154,14 +224,27 @@ def _imports_check(
     stdlib = set(sys.stdlib_module_names) | {"__future__"}
     problems = []
     for fname, source in files.items():
-        for mod in sorted(_top_level_imports(source)):
-            if mod not in stdlib and mod.lower() not in allowed and mod not in allowed:
-                problems.append(
-                    f"{fname}: imports `{mod}`, which is not an allowed dependency"
+        seen: set[str] = set()
+        for mod, line in sorted(_import_sites(source), key=lambda t: t[1]):
+            if mod in stdlib or mod.lower() in allowed or mod in allowed or mod in seen:
+                continue
+            seen.add(mod)
+            msg = f"{fname}:{line}: `{mod}` is not in the Python standard library and is not an allowed dependency"
+            if fname.startswith("test_"):
+                msg += (
+                    f". If you meant the script under test, import it as "
+                    f"`import {script_module}` (that is the only local module)"
                 )
+            problems.append(msg)
     if problems:
-        allowed_text = ", ".join(allowed_dependencies) or "none (standard library only)"
-        problems.append(f"Allowed third-party dependencies: {allowed_text}")
+        if allowed_dependencies:
+            rule = "Allowed third-party packages: " + ", ".join(allowed_dependencies)
+        else:
+            rule = "The constraint is standard library only (no third-party packages)"
+        problems.append(
+            f"{rule}. Remove each offending import and use the standard library instead "
+            "(e.g. argparse, collections, re, json, pathlib, csv)."
+        )
     return CheckResult(name="imports", passed=not problems, output="\n".join(problems))
 
 
@@ -187,6 +270,7 @@ def run_checks(
     timeout: float = 60.0,
     run_script: bool = True,
     lint: bool = True,
+    strict_lint: bool = False,
     typecheck: bool = False,
     python: str | None = None,
     workdir: str | Path | None = None,
@@ -195,9 +279,11 @@ def run_checks(
     """Write the script and tests to a fresh directory and run every check on them.
 
     Checks, in order: ``syntax`` (both files compile), ``imports`` (only when
-    ``constraints.allowed_dependencies`` is set), ``smoke`` (``python <script> *smoke_args``
-    exits 0; disable with ``run_script=False``), ``pytest`` (every test file passes),
-    ``ruff`` (``lint=True`` and ruff installed) and ``mypy`` (``typecheck=True`` and mypy
+    ``constraints.allowed_dependencies`` is set), ``smoke`` (``python <script> --help`` if it
+    uses argparse, else a bare ``python <script>``, or ``constraints.smoke_args`` when given;
+    must exit 0; the report shows the command, exit code, stdout and stderr; disable with
+    ``run_script=False``), ``pytest`` (every test file passes),
+    ``ruff`` (``lint=True`` and ruff installed; advisory unless ``strict_lint``) and ``mypy`` (``typecheck=True`` and mypy
     installed). A checker that is not installed is reported as skipped, not failed. When the
     syntax check fails the rest are skipped, since they could only repeat it.
 
@@ -212,7 +298,10 @@ def run_checks(
         constraints: Supplies ``smoke_args`` and ``allowed_dependencies``.
         timeout: Wall-clock seconds per subprocess.
         run_script: Whether to run the smoke check.
-        lint: Whether to run ruff if it is installed.
+        lint: Whether to run ruff if it is installed. By default lint is *advisory*: its
+            findings are in the report (and so reach the model) but only ruff's real-error
+            rules (``E9,F63,F7,F82``: syntax errors, undefined names, ...) fail the check.
+        strict_lint: Fail the check on any ruff finding.
         typecheck: Whether to run mypy if it is installed.
         python: The interpreter for the smoke run and pytest (default: this one). It needs
             pytest installed.
@@ -262,6 +351,7 @@ def run_checks(
                 {script_name: script, **test_files},
                 constraints.allowed_dependencies,
                 {stem, *(Path(f).stem for f in test_files)},
+                stem,
             )
         )
 
@@ -273,15 +363,17 @@ def run_checks(
         run_env["PYTHONPATH"] = str(wd)
 
         if run_script:
-            report.checks.append(
-                _run(
-                    [python, script_name, *constraints.smoke_args],
-                    cwd=wd,
-                    timeout=timeout,
-                    env=run_env,
-                    name="smoke",
-                )
+            args = smoke_args_for(script, constraints)
+            smoke = _run(
+                [python, script_name, *args],
+                cwd=wd,
+                timeout=timeout,
+                env=run_env,
+                name="smoke",
+                describe=" ".join(["python", script_name, *args]),
             )
+            smoke.output += _smoke_advice(constraints, args, smoke)
+            report.checks.append(smoke)
         else:
             report.checks.append(CheckResult(name="smoke", passed=True, skipped=True))
 
@@ -314,13 +406,21 @@ def run_checks(
         files = [script_name, *test_files]
         ruff = _tool_command("ruff", python) if lint else None
         if ruff:
-            report.checks.append(
-                _run(
+            base = [*ruff, "check", "--isolated", "--no-cache"]
+            full = _run(
+                [*base, "--output-format", "concise", *files],
+                cwd=wd,
+                timeout=timeout,
+                env=run_env,
+                name="ruff",
+            )
+            if not strict_lint and full.returncode in (0, 1):
+                # Advisory: the findings stay in the report, but only real errors fail it.
+                errors = _run(
                     [
-                        *ruff,
-                        "check",
-                        "--isolated",
-                        "--no-cache",
+                        *base,
+                        "--select",
+                        _LINT_ERRORS,
                         "--output-format",
                         "concise",
                         *files,
@@ -330,7 +430,22 @@ def run_checks(
                     env=run_env,
                     name="ruff",
                 )
-            )
+                findings = full.output.strip()
+                if errors.returncode == 1:
+                    full.output = (
+                        f"errors (these fail the run):\n{errors.output.strip()}\n\n"
+                        f"all findings:\n{findings}"
+                    )
+                else:
+                    full.passed = True
+                    full.advisory = full.returncode == 1
+                    full.output = (
+                        "advisory style findings (they do not fail the run; fix them if easy):\n"
+                        + findings
+                        if full.advisory
+                        else ""
+                    )
+            report.checks.append(full)
         else:
             why = "disabled" if not lint else "ruff is not installed"
             report.checks.append(

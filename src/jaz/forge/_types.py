@@ -9,10 +9,21 @@ CLI output and the agent repairing the script.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
+
+_WEIGHTS = {
+    "syntax": 1000,
+    "imports": 100,
+    "smoke": 10,
+    "pytest": 10,
+    "ruff": 1,
+    "mypy": 1,
+}
+_PYTEST_COUNT = re.compile(r"(\d+) (?:failed|error)")
 
 # The feedback a single check contributes is cut to this many characters (head and tail
 # kept). A traceback's last lines carry the exception, its first lines the entry point;
@@ -39,13 +50,15 @@ class Constraints:
             ``["requests", "pyyaml"]``). ``None`` means no restriction is checked; an empty
             list means standard library only. ``pytest`` is always allowed in the tests.
         smoke_args: Command-line arguments for the smoke run (``python script.py *args``),
-            which must exit 0.
+            which must exit 0. ``None`` (default) means *choose for me*: ``--help`` when the
+            script uses argparse/optparse/click/typer (so a CLI that requires a file still
+            passes), otherwise no arguments. ``()`` forces a run with no arguments.
         notes: Any other requirement, in plain words (style, no network access, ...).
     """
 
     python_version: str | None = None
     allowed_dependencies: Sequence[str] | None = None
-    smoke_args: Sequence[str] = ()
+    smoke_args: Sequence[str] | None = None
     notes: str = ""
 
     def __post_init__(self) -> None:
@@ -56,7 +69,7 @@ class Constraints:
             object.__setattr__(
                 self, "allowed_dependencies", tuple(self.allowed_dependencies)
             )
-        if not isinstance(self.smoke_args, tuple):
+        if self.smoke_args is not None and not isinstance(self.smoke_args, tuple):
             object.__setattr__(self, "smoke_args", tuple(self.smoke_args))
 
     def __str__(self) -> str:
@@ -72,14 +85,25 @@ class Constraints:
         else:
             deps = ", ".join(self.allowed_dependencies)
             lines.append(f"- Dependencies: standard library plus only: {deps}")
-        if self.smoke_args:
+        if self.smoke_args is not None:
+            shown = " ".join(self.smoke_args)
             lines.append(
-                f"- `python <script> {' '.join(self.smoke_args)}` must exit with status 0"
+                f"- Smoke run: the forge runs `python <script> {shown}`".rstrip()
+                + "; it must exit with status 0"
             )
         else:
             lines.append(
-                "- `python <script>` with no arguments must exit with status 0"
+                "- Smoke run (exit status must be 0): if the script uses argparse the forge "
+                "runs `python <script> --help` (so required arguments are fine, but use "
+                "argparse and keep `-h/--help` working); otherwise it runs `python <script>` "
+                "with NO arguments, so then the script must print its usage and exit 0 when "
+                "given none, and must not wait for input"
             )
+        lines.append(
+            "- Tests are run with pytest from the script's directory; import the script as "
+            "`import <module>` and test its functions (and `main(argv)` if it has one), "
+            "never by running it blindly"
+        )
         if self.notes:
             lines.append(f"- Other requirements: {self.notes}")
         return "\n".join(lines)
@@ -123,19 +147,26 @@ class CheckResult:
     skipped: bool = False
     duration_s: float = 0.0
     timed_out: bool = False
+    #: Findings reported and fed back to the model but not counted as a failure (lint, by
+    #: default). ``passed`` is true; ``output`` holds the findings.
+    advisory: bool = False
 
     def __str__(self) -> str:
         if self.skipped:
             status = "SKIPPED"
         elif self.timed_out:
             status = "TIMED OUT"
+        elif self.advisory:
+            status = "ADVISORY"
         else:
             status = "PASSED" if self.passed else "FAILED"
         head = f"[{status}] {self.name}"
         if self.returncode is not None and not self.skipped:
             head += f" (exit code {self.returncode})"
         body = _clip(self.output.strip())
-        return f"{head}\n{body}" if body and not self.passed else head
+        return (
+            f"{head}\n{body}" if body and (not self.passed or self.advisory) else head
+        )
 
 
 @dataclass
@@ -152,6 +183,22 @@ class RunReport:
     def failed(self) -> list[CheckResult]:
         return [c for c in self.checks if not (c.passed or c.skipped)]
 
+    @property
+    def score(self) -> int:
+        """How bad this report is; lower is better (0 = everything passed).
+
+        Failed checks are weighted by how much they block: a syntax error (nothing else
+        could run) is worst, then a disallowed import, then smoke/pytest failures (pytest
+        by the number of failing tests, capped), then strict lint/type findings. Used to
+        keep the best candidate so far and repair from it instead of from a regression.
+        """
+        total = 0
+        for c in self.failed:
+            total += _WEIGHTS.get(c.name, 1)
+            if c.name == "pytest":
+                total += min(9, sum(int(n) for n in _PYTEST_COUNT.findall(c.output)))
+        return total
+
     def __str__(self) -> str:
         summary = (
             "ALL CHECKS PASSED"
@@ -161,6 +208,9 @@ class RunReport:
                 + ", ".join(c.name for c in self.failed)
             )
         )
+        advisory = [c.name for c in self.checks if c.advisory]
+        if advisory:
+            summary += f" (advisory findings, not failures: {', '.join(advisory)})"
         return summary + "\n\n" + "\n\n".join(str(c) for c in self.checks)
 
 
@@ -178,6 +228,8 @@ class Iteration:
     report: RunReport | None
     error: str | None = None
     duration_s: float = 0.0
+    #: The model's raw replies this round (direct mode), kept for diagnosis.
+    replies: list[str] = field(default_factory=list)
     #: How the model was driven this round: ``"agent"`` (a JAZ invoke) or ``"direct"``.
     mode: str = "agent"
 
@@ -209,6 +261,9 @@ class ForgeResult:
     hints: list[str] = field(default_factory=list)
     #: ``SyntaxWarning`` texts raised by the model's own REPL code, kept off the terminal.
     repl_warnings: list[str] = field(default_factory=list)
+    #: ``Iteration.index`` of ``candidate`` when it is the best-scoring one and nothing
+    #: passed (else ``None``).
+    best_index: int | None = None
 
     def __post_init__(self) -> None:
         if not self.tests_name:
@@ -245,6 +300,11 @@ class ForgeResult:
             )
         if self.error:
             lines.append(f"error: {self.error}")
+        if self.best_index is not None and not self.passed:
+            lines.append(
+                f"best candidate so far: #{self.best_index} (fewest/least severe failures); "
+                "it is the one returned and written with --write-failed"
+            )
         lines.extend(f"hint: {h}" for h in self.hints)
         return "\n".join(lines)
 
@@ -268,12 +328,19 @@ class ForgeResult:
                 (d / "report.txt").write_text(str(it.report), encoding="utf-8")
             if it.error:
                 (d / "error.txt").write_text(it.error, encoding="utf-8")
+            if it.replies:
+                sep = "\n\n" + "=" * 70 + "\n\n"
+                (d / "replies.txt").write_text(sep.join(it.replies), encoding="utf-8")
         record = {
             "status": self.status,
             "error": self.error,
             "hints": self.hints,
             "script_name": self.script_name,
-            "iterations": [asdict(it) for it in self.iterations],
+            "best_index": self.best_index,
+            "iterations": [
+                {k: v for k, v in asdict(it).items() if k != "replies"}
+                for it in self.iterations
+            ],
         }
         (root / "history.json").write_text(
             json.dumps(record, indent=2), encoding="utf-8"
