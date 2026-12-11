@@ -18,6 +18,11 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   agent REPL fails a step. Agent steps now return plain strings, are told not to import,
   compile or `raise` in the REPL, get corrective feedback for those errors, and default to 6
   turns per step; REPL `SyntaxWarning`s are captured, not printed.
+- `LiteLLM` merges consecutive same-role messages before sending (`normalize_messages=True` by
+  default), so strict chat templates such as Mistral's on LM Studio accept the agent's first
+  turn, which has two `user` messages.
+- `jaz-forge --api-key KEY`; with `--api-base` and no key on the command line, in the
+  environment or in the `/login` store, a placeholder key is sent so local servers work.
 - forge: the smoke run uses `--help` for argparse scripts (or `--run-arg`) and reports the
   command, exit code and stderr; ruff is advisory unless `--strict-lint`; repairs start from
   the best-scoring candidate and a failed run returns that one; clearer `imports` messages;

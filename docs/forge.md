@@ -229,13 +229,31 @@ jaz-forge improve legacy_tool.py --goal "Split main() into small functions"
 jaz-forge check wordfreq.py --tests test_wordfreq.py
 ```
 
-Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
+Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS`, `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
 (repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations`, `--max-turns` (agent mode, default 6),
 `--max-cost`, `--max-calls`, `--timeout`, `--no-run`, `--no-lint`, `--strict-lint`, `--typecheck`,
 `--self-check`, `--spec-file FILE`, `--tests-out PATH`, `--write-failed` (by default nothing
 is written unless every check passed), `--api-base URL` (local OpenAI-compatible server) and
 `--model copilot:<id>` (GitHub Copilot backend; needs the `copilot` extra). The exit code is
 0 when everything passed, 1 otherwise.
+
+## Local servers: API keys and strict chat templates
+
+**API key.** The `openai/...` route refuses to send a request without some key, even to a local
+server that ignores it. `jaz-forge` picks the key in this order: `--api-key KEY`; then the
+provider's exported variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...) or a key stored by the
+`jaz` console's `/login`; then, **only when `--api-base` is given** and none of those exists, the
+placeholder `local`. Without `--api-base` no placeholder is ever sent, so a missing key for a
+hosted provider still fails with the provider's own error.
+
+**Strict chat templates.** Agent mode sends two `user` messages on its first turn (the task,
+then the `<return_type>` block). Mistral's chat template, as LM Studio applies it, rejects
+that: *conversation roles must alternate user and assistant roles*. JAZ's `LiteLLM` backend now
+merges runs of same-role messages before sending (system messages into one leading message,
+consecutive plain user or assistant messages joined with a blank line; tool calls and tool
+results are left untouched). It is on by default; `LiteLLM(..., normalize_messages=False)`
+sends the list exactly as the agent built it. Direct mode sends one system and one user message,
+so it never had the problem.
 
 ## Example
 
