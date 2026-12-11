@@ -60,3 +60,17 @@ def test_empty_reply_raises():
 def test_is_empty_tests():
     assert is_empty_tests("# no new tests\n")
     assert not is_empty_tests("def test_x():\n    pass\n")
+
+
+def test_a_file_split_over_several_blocks_is_joined_when_that_makes_it_compile():
+    reply = (
+        "First the imports and helper:\n```python\nimport sys\n\n\ndef f():\n    return (1,\n```\n"
+        "Then the rest:\n```python\n    2)\n```\n"
+    )
+    # Neither block compiles alone; in order they form one valid file.
+    assert extract_code(reply) == "import sys\n\n\ndef f():\n    return (1,\n\n    2)\n"
+
+
+def test_largest_block_still_wins_when_it_compiles():
+    reply = f"```python\n{CODE}\nx = 2\n```\n```python\ny = 3\n```"
+    assert "y = 3" not in extract_code(reply) and "x = 2" in extract_code(reply)
