@@ -518,6 +518,9 @@ result = generate("...spec...", constraints=Constraints(allowed_dependencies=[])
 print(result.summary()); print(result.files().keys())
 ```
 
+Argparse scripts are smoke-run with `--help` (or your `--run-arg`s), lint is advisory unless
+`--strict-lint`, and a failed run keeps and returns its best candidate, not its last.
+
 `--mode auto` (the default) drives a hosted model as a JAZ agent, and a local one (any
 `--api-base`, `ollama/...`, `lm_studio/...`) with a plain chat completion that returns the file in a
 fenced block, which small models handle far better; `--mode agent|direct` forces either:

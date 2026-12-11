@@ -18,6 +18,10 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   agent REPL fails a step. Agent steps now return plain strings, are told not to import,
   compile or `raise` in the REPL, get corrective feedback for those errors, and default to 6
   turns per step; REPL `SyntaxWarning`s are captured, not printed.
+- forge: the smoke run uses `--help` for argparse scripts (or `--run-arg`) and reports the
+  command, exit code and stderr; ruff is advisory unless `--strict-lint`; repairs start from
+  the best-scoring candidate and a failed run returns that one; clearer `imports` messages;
+  raw replies saved with `--history-dir`.
 
 ## 0.2.1 — 2026-12-07
 

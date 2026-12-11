@@ -89,6 +89,62 @@ agent step a `BudgetPool` with what is left.
 Any configured backend works: `jaz.configure(llm=...)`, a surrounding `jaz.ConfigOverride`, or
 `llm=` on the call.
 
+## How a candidate is judged
+
+Each round writes the script and its tests to a fresh temp directory and runs these checks
+(`jaz-forge check` runs the same ones):
+
+| check | passes when | notes |
+|---|---|---|
+| `syntax` | both files compile | if not, the rest are skipped |
+| `imports` | only allowed imports (when a dependency constraint is set) | names each offending module with file and line |
+| `smoke` | the script exits 0 | see below; the report shows the command, exit code, stdout and stderr |
+| `pytest` | every test passes | |
+| `ruff` | no *real errors* | advisory otherwise, see below |
+| `mypy` | (opt-in, `--typecheck`) | |
+
+### The smoke run, and why it is not just `python script.py`
+
+A bare run of an argparse CLI that requires a file exits 2, which says nothing about whether the
+script works, and it made every round fail with no way for the model to know why. So:
+
+- **You pass `--run-arg ARG ...` (or `Constraints(smoke_args=[...])`):** exactly
+  `python script.py ARG ...` is run, and must exit 0. `--run-arg` with nothing else cannot
+  express "no arguments"; pass `smoke_args=()` in Python for a forced bare run.
+- **Otherwise (the default):** if the script imports `argparse`/`optparse`/`click`/`typer`/
+  `fire`/`docopt`, the smoke run is `python script.py --help`, which exits 0 for any argument
+  parser and proves the script starts, imports and builds its parser. Otherwise it is a bare
+  `python script.py`, so a script that reads `sys.argv` must print usage and exit 0 when given
+  none.
+
+The contract is part of the `constraints` text every step sees ("Smoke run: ..."), so the model
+knows how the script will be started *before* it writes it. Behaviour beyond `--help` is the
+tests' job (they call `main(argv)`), which is why the prompts ask for a testable `main(argv=None)`.
+When the smoke run fails, the feedback is: the command that ran, `exit code: N`, stdout and
+stderr, plus one sentence on the rule it broke.
+
+### Lint is advisory
+
+Small models produce unused imports and long lines constantly; letting ruff fail the round
+meant no round ever passed. By default the ruff findings are **in the report** (so the model
+sees them when it repairs something else) but do **not fail the check**, except ruff's
+real-error rules `E9`, `F63`, `F7` and `F82` (syntax errors, invalid comparisons, undefined
+names), which still do. `--strict-lint` / `strict_lint=True` fails on any finding; `--no-lint`
+skips ruff. A round with only advisory findings counts as passed.
+
+### Best-so-far
+
+Rounds can get worse (a repair that fixes the logic but breaks the syntax). Every report has a
+score: failed checks weighted `syntax` 1000 > `imports` 100 > `smoke` / `pytest` 10 (pytest plus
+its failing-test count, up to 9) > `ruff` / `mypy` 1. Repairs start from the **best-scoring**
+candidate so far (ties go to the latest), and when that is not the latest the model is told
+("attempt #5 made things worse and was discarded; you are fixing attempt #3"). If nothing
+passes, `result.candidate` (and `--write-failed`) is the best candidate, not the last one;
+`result.best_index` and the summary say which round it was.
+
+Each round's raw model replies are saved as `replies.txt` in `--history-dir`, so you can see
+exactly what the model wrote around its code block.
+
 ## Python API
 
 ```python
@@ -174,8 +230,8 @@ jaz-forge check wordfreq.py --tests test_wordfreq.py
 ```
 
 Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
-(repeatable, smoke-run arguments), `--notes "..."`, `--max-iterations`, `--max-turns` (agent mode, default 6),
-`--max-cost`, `--max-calls`, `--timeout`, `--no-run`, `--no-lint`, `--typecheck`,
+(repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations`, `--max-turns` (agent mode, default 6),
+`--max-cost`, `--max-calls`, `--timeout`, `--no-run`, `--no-lint`, `--strict-lint`, `--typecheck`,
 `--self-check`, `--spec-file FILE`, `--tests-out PATH`, `--write-failed` (by default nothing
 is written unless every check passed), `--api-base URL` (local OpenAI-compatible server) and
 `--model copilot:<id>` (GitHub Copilot backend; needs the `copilot` extra). The exit code is
@@ -196,6 +252,7 @@ one.
 - Allowed dependencies are checked statically from top-level imports; they are not
   installed for you. The interpreter running the checks must already have them.
 - A script must be importable without side effects and its smoke run must exit 0 (use
-  `--run-arg` or `--no-run` for scripts that need input).
+  `--run-arg` or `--no-run` for scripts that need input; argparse scripts are smoke-run
+  with `--help`).
 - Model-written tests can still be wrong; repairs are told never to weaken a test, and in
   improve mode your locked tests are the real guard.
