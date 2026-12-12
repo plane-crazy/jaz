@@ -147,13 +147,17 @@ original script) are never modified. With no ruff, or if it fails, the fix is sk
 
 ### Which step repairs what
 
-Each repair round asks the model to look at the tests first when they may be at fault: pytest
-failed (this includes a test file with no `test_*` functions, which pytest reports as exit code
-5), the tests have a syntax error, or ruff/mypy report findings in the tests file. If the last
-two rounds failed pytest on exactly the same tests, the test-repair step is told so (the script
-did not fix it, so suspect the tests: Unix-only paths, files outside `tmp_path`, wrong
-expectations). If the only failures are lint/type findings in the tests file, the script is
-left alone. In `improve` the same logic applies to the new tests only; locked tests never change.
+Each repair round asks the model to look at the tests first only when they may be at fault:
+a pytest collection/import/fixture error, an assertion or exception raised in the tests file (the
+deepest project frame of the traceback decides), a test file with no `test_*` functions (pytest
+exit code 5), a syntax error in the tests, or ruff/mypy findings in the tests file. Failures
+that were raised inside the script (`NameError` in `script.py`...) or in a locked test file, and
+smoke/import failures and lint findings in the script, go straight to the script repair. If the
+same pytest failure repeats on two rounds running, the tests are looked at anyway, with a note
+(Unix-only paths, files outside `tmp_path`, wrong expectations). If every failure is the tests'
+own mistake (lint findings in the tests file, or a library call made by the tests that raised,
+such as `Path.mkdir()` -> `FileExistsError`), the script is left alone. In `improve` the same
+logic applies to the new tests only; locked tests never change.
 
 pytest runs with `--tb=short`, and each check's output in a repair prompt is capped at 6,000
 characters (head and tail kept, `[... truncated N characters ...]` in between, the pytest
@@ -184,7 +188,10 @@ skipped.
 Rounds can get worse (a repair that fixes the logic but breaks the syntax). Every report has a
 score: failed checks weighted `syntax` 1000 > `imports` 100 > `smoke` / `pytest` 10 (pytest plus
 its failing-test count, up to 9) > `ruff` / `mypy` 1. Repairs start from the **best-scoring**
-candidate so far (ties go to the latest), and when that is not the latest the model is told
+candidate so far (ties go to the latest; the exception is a latest attempt whose script is
+sound and whose only failure is its own tests, which is then repaired instead), and when the
+base is not the latest the progress label says so (`repairing script (after failed pytest in
+attempt #3)`) and the model is told
 ("attempt #5 made things worse and was discarded; you are fixing attempt #3"). If nothing
 passes, `result.candidate` (and `--write-failed`) is the best candidate, not the last one;
 `result.best_index` and the summary say which round it was.

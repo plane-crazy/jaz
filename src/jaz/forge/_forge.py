@@ -29,7 +29,7 @@ import logging
 import re
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -146,6 +146,8 @@ class _Run:
         self.on_phase = on_phase
         self.iteration_now = 1
         self.repair_failures: list[str] = []
+        #: The attempt a repair rolled back to when it is not the latest one (else ``None``).
+        self.repair_from: int | None = None
         self.tests_name = f"test_{self.module}.py"
         self.locked: dict[str, str] = {}
         self.meter: Meter | None = None
@@ -312,7 +314,8 @@ class _Run:
         """Ask the model for one file (``kind`` names the task in ``_prompts.TASKS``)."""
         label = _STEP_LABELS.get(kind, kind)
         if kind.startswith(("repair", "fix_")) and self.repair_failures:
-            label += " (after failed " + ", ".join(self.repair_failures) + ")"
+            where = f" in attempt #{self.repair_from}" if self.repair_from else ""
+            label += " (after failed " + ", ".join(self.repair_failures) + where + ")"
         self.phase(label)
         inputs = {k: v for k, v in inputs.items() if v is not None}
         if self.mode_now == "direct":
@@ -596,23 +599,135 @@ def _output_mentions(output: str, name: str) -> bool:
     return any(line.lstrip().startswith(f"{name}:") for line in output.splitlines())
 
 
-def _tests_suspect(report: RunReport | None, tests_name: str) -> bool:
-    """Whether the tests may be at fault, so the model should look at them before the script.
+_SECTION = re.compile(r"^_{2,} .+? _{2,}$", re.MULTILINE)
+_FRAME = re.compile(r"^(\S+?\.py):\d+: ", re.MULTILINE)
+_CAPTURED = re.compile(r"^-{3,} Captured ", re.MULTILINE)
+_SUMMARY_START = re.compile(r"^=+ short test summary info", re.MULTILINE)
+_ASSERTION_E = re.compile(r"^E\s+(assert\b|AssertionError\b|Failed:)", re.MULTILINE)
 
-    True when pytest failed (that includes collecting no tests at all, exit code 5), when the
-    syntax check hit the tests file, or when ruff or mypy fail with findings located in the
-    tests file.
+
+def _pytest_blame(
+    output: str, script_name: str, editable: str, locked: Collection[str]
+) -> list[str]:
+    """Where each failure in a ``pytest --tb=short`` report was raised, one word per failure.
+
+    The deepest frame in a project file decides: ``"script"`` (the exception came from inside
+    the script), ``"locked"`` (a locked test file: not ours to edit), ``"test-lib"`` (the
+    editable tests called a library that raised, e.g. ``Path.mkdir`` -> ``FileExistsError``: a
+    mistake in the test itself), ``"test"`` (raised in the editable tests: an assertion or a
+    wrong call, the script may be wrong instead) or ``"unknown"`` (no frame to go by).
+    """
+    body = _SUMMARY_START.split(output, maxsplit=1)[0]
+    parts = _SECTION.split(body)
+    kinds: list[str] = []
+    for part in parts[1:]:  # parts[0] is what precedes the first failure header
+        captured = _CAPTURED.search(part)
+        text = part[: captured.start()] if captured else part
+        frames = [re.split(r"[\\/]", m.group(1))[-1] for m in _FRAME.finditer(text)]
+        known = {script_name, editable, *locked}
+        last = max((i for i, f in enumerate(frames) if f in known), default=None)
+        if last is None:
+            kinds.append("unknown")
+        elif frames[last] == script_name:
+            kinds.append("script")
+        elif frames[last] != editable:
+            kinds.append("locked")
+        elif last < len(frames) - 1 and not _ASSERTION_E.search(text):
+            kinds.append("test-lib")
+        else:
+            kinds.append("test")
+    return kinds
+
+
+def _tests_suspect(
+    report: RunReport | None,
+    tests_name: str,
+    script_name: str | None = None,
+    locked: Collection[str] = (),
+    *,
+    force: bool = False,
+) -> bool:
+    """Whether the (editable) tests may be at fault, so the model should look at them before
+    the script.
+
+    True when the syntax check hit the tests file, when ruff or mypy fail with findings located
+    in the tests file, or when pytest failed in a way that points at them: a collection or
+    fixture error, an assertion or exception raised in the tests file, or a failure with no
+    traceback to go by (including no tests collected, exit code 5). Not when every pytest
+    failure was raised inside the script (``NameError`` in ``script.py``...) or in a locked test
+    file, nor for smoke/import failures. ``force`` (the same pytest failure twice running)
+    makes any pytest failure suspect: changing the script did not help. Without
+    ``script_name`` every pytest failure counts, as before.
     """
     if report is None:
         return False
     for c in report.failed:
         if c.name == "pytest":
-            return True
-        if c.name in ("syntax", "ruff", "mypy") and _output_mentions(
+            if force or script_name is None:
+                return True
+            kinds = _pytest_blame(c.output, script_name, tests_name, locked)
+            if not kinds or any(k in ("test", "test-lib", "unknown") for k in kinds):
+                return True
+        elif c.name in ("syntax", "ruff", "mypy") and _output_mentions(
             c.output, tests_name
         ):
             return True
     return False
+
+
+def _tests_at_fault(
+    report: RunReport | None, tests_name: str, script_name: str, locked: Collection[str]
+) -> bool:
+    """Whether every failure is plainly a mistake in the editable tests, so the script (which
+    passed everything else) should be left alone: ruff/mypy/syntax findings only in the tests
+    file, or pytest failures all raised by a library call made directly in the tests
+    (``FileExistsError`` from ``Path.mkdir``...). Assertions are not included: they could just
+    as well be the script's fault."""
+    if report is None or not report.failed:
+        return False
+    for c in report.failed:
+        if c.name == "pytest":
+            kinds = _pytest_blame(c.output, script_name, tests_name, locked)
+            if not kinds or any(k != "test-lib" for k in kinds):
+                return False
+        elif c.name in ("syntax", "ruff", "mypy"):
+            lines = [
+                ln.strip()
+                for ln in c.output.splitlines()
+                if re.match(r"^\S+?:\d+:", ln.strip())
+            ]
+            if not lines or any(not ln.startswith(f"{tests_name}:") for ln in lines):
+                return False
+        else:
+            return False
+    return True
+
+
+def _latest(history: list[Iteration]) -> Iteration | None:
+    return next(
+        (it for it in reversed(history) if it.candidate and it.report is not None),
+        None,
+    )
+
+
+def _base(
+    history: list[Iteration], tests_name: str, script_name: str, locked: Collection[str]
+) -> Iteration | None:
+    """The attempt to repair from: the best-scoring one, except when the latest attempt's
+    script is sound and only its own tests are wrong.
+
+    Scores rank a plain test mistake (pytest fails) below a script that merely has a mypy or
+    ruff finding, so repairing from the best attempt would throw the sound script away and
+    never see the test mistake, which only the latest report shows. Then the latest attempt is
+    the base.
+    """
+    best = _best(history)
+    latest = _latest(history)
+    if best is None or latest is None or latest is best:
+        return best
+    if _tests_at_fault(latest.report, tests_name, script_name, locked):
+        return latest
+    return best
 
 
 def _only_tests_lint(report: RunReport | None, tests_name: str) -> bool:
@@ -785,8 +900,16 @@ def generate(
             c, report = prev.candidate, prev.report
             run.repair_failures = [c.name for c in report.failed] if report else []
             assert c is not None
+            latest = _latest(history)
+            run.repair_from = prev.index if latest is not prev else None
+            repeated = _repeat_note(history) is not None
             tests = c.tests
-            if _tests_suspect(report, run.tests_name) or not tests.strip():
+            if (
+                _tests_suspect(
+                    report, run.tests_name, run.script_name, run.locked, force=repeated
+                )
+                or not tests.strip()
+            ):
                 tests = run.keep_tests_if_wiped(
                     c.tests,
                     run.write(
@@ -798,8 +921,11 @@ def generate(
                         note=_repeat_note(history),
                     ),
                 )
-            if _only_tests_lint(report, run.tests_name):
-                # Only the tests have lint/type errors: the script passed, leave it alone.
+            if _only_tests_lint(report, run.tests_name) or (
+                not repeated
+                and _tests_at_fault(report, run.tests_name, run.script_name, run.locked)
+            ):
+                # Only the tests are wrong: the script passed, leave it alone.
                 return Candidate(script=c.script, tests=tests)
             script = run.write(
                 "repair_script",
@@ -815,7 +941,7 @@ def generate(
 
     with run.ambient():
         while len(history) < run.max_iterations:
-            prev = _best(history)
+            prev = _base(history, run.tests_name, run.script_name, run.locked)
             it, stop = _step(
                 run,
                 history,
@@ -993,8 +1119,13 @@ def improve(
                 c, report = prev.candidate, prev.report
                 run.repair_failures = [c.name for c in report.failed] if report else []
                 assert c is not None
+                latest = _latest(history[improve_start:])
+                run.repair_from = prev.index if latest is not prev else None
+                repeated = _repeat_note(history) is not None
                 extra = c.tests
-                if _tests_suspect(report, run.tests_name):
+                if _tests_suspect(
+                    report, run.tests_name, run.script_name, run.locked, force=repeated
+                ):
                     extra = run.keep_tests_if_wiped(
                         c.tests,
                         run.write(
@@ -1008,7 +1139,12 @@ def improve(
                         ),
                         allow_empty=True,
                     )
-                if _only_tests_lint(report, run.tests_name):
+                if _only_tests_lint(report, run.tests_name) or (
+                    not repeated
+                    and _tests_at_fault(
+                        report, run.tests_name, run.script_name, run.locked
+                    )
+                ):
                     return Candidate(script=c.script, tests=extra)
                 new = run.write(
                     "improve_script",
@@ -1024,7 +1160,9 @@ def improve(
             return go
 
         while len(history) < run.max_iterations:
-            prev = _best(history[improve_start:])
+            prev = _base(
+                history[improve_start:], run.tests_name, run.script_name, run.locked
+            )
             it, stop = _step(
                 run,
                 history,

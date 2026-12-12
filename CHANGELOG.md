@@ -87,6 +87,17 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   `--resume` / `--from-stage` / `--checkpoint-dir` / `--history-dir` / `--write-failed` continue
   from a checkpoint. `improve(tests=...)` now also accepts a `{file name: source}` mapping and
   `extra_tests_name=`.
+- forge repair targeting: (1) `improve`/`generate` repair from the best-scoring attempt, so a
+  test mistake that only the *latest* attempt showed (e.g. `Path.mkdir()` without `exist_ok`
+  in the new tests) was never seen when the best attempt only had a lint/mypy finding, and
+  only the script was retried until `max_iterations`; the latest attempt is now the base when
+  its only problem is its own tests, and then only the tests are repaired. (2) `repairing
+  tests` no longer runs when every pytest failure was raised inside the script or a locked
+  test file (`NameError` in the script...), nor for smoke/import/script-only lint failures; it
+  still runs for collection errors, assertions or exceptions raised in the tests file, lint
+  findings in it, and when the same failure repeats. (3) The progress label of a repair that
+  rolled back says which attempt it builds on: `repairing tests (after failed pytest, mypy in
+  attempt #2)`.
 
 ## 0.2.1 — 2026-12-07
 
