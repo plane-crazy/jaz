@@ -57,6 +57,7 @@ from ._exceptions import (
     _header_details,
     _response_details,
 )
+from ._messages import normalize_chat_messages
 from ._types import LLMResponse, ModelInfo, RetryPolicy
 
 # Retry settings that would otherwise ride the open tail as request params, refused by name. A
@@ -2232,6 +2233,7 @@ class LiteLLM(BaseLLM):
         model: str,
         allowed_openai_params: list[str] | None = None,
         drop_params: bool | None = None,
+        normalize_messages: bool = True,
         retry_policy: RetryPolicy | Mapping[str, Any] = RetryPolicy(),  # noqa: B008
         **query_params: Any,
     ) -> None:
@@ -2260,6 +2262,10 @@ class LiteLLM(BaseLLM):
             None if allowed_openai_params is None else tuple(allowed_openai_params)
         )
         self._drop_params = drop_params
+        # On by default: merging same-role runs changes nothing a permissive template sees and
+        # is what lets strict ones (Mistral on LM Studio) accept the agent's first turn. Turn it
+        # off to send the message list exactly as the agent built it.
+        self._normalize_messages = normalize_messages
 
     def __repr__(self) -> str:
         return repr_call(
@@ -2300,6 +2306,11 @@ class LiteLLM(BaseLLM):
         return clone
 
     def _build_params(self, messages: list[Any]) -> dict[str, Any]:
+        # Strict chat templates (Mistral's, as LM Studio applies it) refuse consecutive
+        # same-role messages, and the agent loop sends two `user` messages on its first turn.
+        # Merge them here, at the provider-egress point shared by `complete`/`acomplete`.
+        if self._normalize_messages:
+            messages = normalize_chat_messages(messages)
         params: dict[str, Any] = {"model": self._model, "messages": messages}
         if self._allowed_openai_params is not None:
             # A fresh list per call: the stored value is a frozen tuple (#741), and handing the

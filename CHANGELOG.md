@@ -3,6 +3,82 @@
 All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 (`jaz-lang`); the import name is `jaz`.
 
+## Unreleased (fork: plane-crazy/jaz)
+
+### Added
+
+- **`jaz.forge` and the `jaz-forge` command**: generate a complete Python script and its
+  pytest tests from a spec, run them in a temporary directory (syntax, allowed imports,
+  smoke run, pytest, ruff/mypy when installed) and repair from the failures until green or
+  a limit is hit; `improve` refactors or extends a script while its locked tests stay
+  green. Built on `invoke`, `ReturnType`, `scope`, `BudgetPool` and `IterationLimit`. See
+  `docs/forge.md`. Generated code runs locally in a subprocess — not a security sandbox.
+- `jaz-forge --mode {auto,agent,direct}`: `direct` asks for each file in a fenced block with a
+  plain chat completion (small/local models); `auto` picks it for local backends or after the
+  agent REPL fails a step. Agent steps now return plain strings, are told not to import,
+  compile or `raise` in the REPL, get corrective feedback for those errors, and default to 6
+  turns per step; REPL `SyntaxWarning`s are captured, not printed.
+- `LiteLLM` merges consecutive same-role messages before sending (`normalize_messages=True` by
+  default), so strict chat templates such as Mistral's on LM Studio accept the agent's first
+  turn, which has two `user` messages.
+- `jaz-forge --api-key KEY`; with `--api-base` and no key on the command line, in the
+  environment or in the `/login` store, a placeholder key is sent so local servers work.
+- forge: the default `max_iterations` / `--max-iterations` is 10 (was 5).
+- `jaz-forge` shows a live ASCII progress line (spinner, iteration, current step, timer) on a
+  terminal, and plain phase lines when `stderr` is not one; `--no-progress` turns it off.
+  `generate` / `improve` take `on_phase=` for the same events.
+- forge: the smoke run uses `--help` for argparse scripts (or `--run-arg`) and reports the
+  command, exit code and stderr; ruff is advisory unless `--strict-lint`; repairs start from
+  the best-scoring candidate and a failed run returns that one; clearer `imports` messages;
+  raw replies saved with `--history-dir`.
+- `jaz-forge improve --goal-file FILE`: read the improvement goal from a text/Markdown file,
+  mirroring `generate --spec-file`. Giving both `--goal` and `--goal-file`, or an empty or
+  unreadable `--goal-file`, is an error.
+- `docs/spec-template.md`: a reusable spec template for new scripts (purpose, CLI, behavior,
+  output and exit codes, dependencies, edge cases, required tests).
+- `jaz-forge` reliability: safe `ruff check --fix` (unused/unsorted imports) is applied to
+  the model's own files before each round is judged (never to locked tests or the original
+  script); test repair also triggers on test-file lint/type errors and on the same pytest
+  failure twice in a row, and an empty test file is a clear pytest failure; pytest runs with
+  `--tb=short` and check output is capped at 6,000 characters keeping head and tail
+  (the pytest summary is always kept); test prompts ask for `tmp_path`/`pathlib` paths so
+  tests pass on Windows and Linux.
+- forge prompts: test-writing rules ask for negative, boundary and filter-exclusion
+  fixtures that genuinely exercise the branch under test rather than passing trivially.
+- Guard for test repair: if a test-repair step (`repair_tests`, `fix_characterization`, or the
+  repair of `improve`'s new tests) returns a file with no `test_*` functions, for example the
+  script pasted by mistake, while the previous test file had tests, the previous tests are
+  kept instead of being overwritten (pytest would otherwise collect 0 tests). A previous test
+  file that had no tests can still be replaced, and `# no new tests` stays allowed for
+  `improve`'s extra tests. A hint records when the guard fired.
+- `jaz-forge` defaults: `--max-calls` is now 30 (was unlimited; `--max-calls 0` restores
+  unlimited) and `--llm-timeout` is now 900 seconds (was the provider's default; `--llm-timeout
+  0` restores it). `--max-iterations` stays 10. In the Python API `calls_budget` now defaults
+  to 30 (`None` = unlimited); the LLM request timeout is a property of the backend you pass.
+- Docker sandbox: the smoke run and pytest of one iteration now share **one** ephemeral
+  container (started detached, run with `docker exec`, removed with `docker rm -f` afterwards,
+  including on failure, timeout or Ctrl+C) instead of one container each. `/tmp` is cleared
+  between the two, and a timed-out check gets the container replaced before the next one.
+- **Security check for generated scripts, on by default.** `run_checks` gains a `security`
+  check: ruff's bandit rules on the script only (`--select S --ignore S110,S112,S404,S603`), so
+  `shell=True`, `os.system`, `eval`/`exec`/`pickle`, hardcoded secrets, weak hashes, unsafe
+  temp paths and similar fail the round and are fed back for script repair.
+  `--no-security-check` / `security_check=False` turn it off. The script prompts and
+  `docs/spec-template.md` carry secure-coding rules.
+- **Docker sandbox for `jaz-forge`, on by default.** The smoke run and pytest (the only steps
+  that execute generated code) run in a throwaway `--network=none`, read-only, capability-less
+  container (`--memory=1g --cpus=2 --pids-limit=256`, workspace mounted `:ro`); `syntax`,
+  `imports`, `ruff` and `mypy` stay on the host. `--nosandbox` / `--no-sandbox` restore the
+  local-subprocess behaviour and its warning; `--sandbox-image IMAGE` picks the image (default
+  `jaz-forge-sandbox:py312`, built once from `python:3.12-slim` + pytest). Docker is checked
+  before any model call, with a clear error if it is missing or stopped. The Python API is
+  unchanged by default (`sandbox="none"`); pass `sandbox="docker"` to opt in. See
+  `docs/forge.md`.
+- `jaz-forge` progress: each finished phase stays on screen as a permanent line with its
+  elapsed time (`  [1/10] generating script (direct): 14.2s`) instead of being wiped; the
+  per-round result line and the final summary add a per-phase breakdown
+  (`(32.8s: script 14.2s, tests 18.0s, checks 0.6s)`). `Iteration.phase_times` holds it.
+
 ## 0.2.1 — 2026-12-07
 
 ### Added

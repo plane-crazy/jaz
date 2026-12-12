@@ -1,0 +1,433 @@
+# `jaz.forge`: generate, test and improve Python scripts
+
+`jaz.forge` is a small workflow on top of JAZ for writing **complete, runnable Python
+scripts** with a model and keeping them honest with tests:
+
+1. **Generate** a script from a natural-language spec, with optional constraints
+   (target Python version, allowed third-party dependencies, smoke-run arguments, notes).
+2. **Generate pytest tests** for it, in a separate model step that sees the spec and the
+   script.
+3. **Run** the script and tests in a fresh temporary directory: a syntax check, an
+   allowed-imports check, a smoke run (`python script.py [args]` must exit 0), pytest, and
+   ruff / mypy when they are installed.
+4. **Repair**: failures, tracebacks and lint output go back to the model, which returns a
+   fixed script (and tests, if a test contradicted the spec), until every check passes or
+   an iteration / cost / call limit is reached. Every iteration is kept.
+5. **Improve** an existing script toward a goal (refactor, add a feature) while its tests
+   stay green: your tests are *locked* (run unchanged every time; the model cannot edit
+   them), and new tests the model writes go in a separate file.
+
+> **Safety.** The `jaz-forge` command runs the code a model wrote inside a **Docker sandbox by
+> default** (see [Docker sandbox](#docker-sandbox)): only the smoke run and pytest execute that
+> code, and they run in a throwaway container with no network. With `--nosandbox` (or from
+> Python, where `sandbox="none"` is the default) each check is instead a subprocess with a
+> wall-clock timeout (the whole process group is killed on POSIX), in a temporary directory,
+> with credential-looking environment variables (`*_API_KEY`, `*TOKEN*`, `*SECRET*`,
+> `*PASSWORD*`, `*CREDENTIAL*`) removed. That is **process isolation, not a security
+> sandbox**: the code runs as you and can read your files and use the network. Review what it
+> writes, or run forge inside a container or VM.
+
+## Modes: `agent`, `direct`, `auto`
+
+Every model step produces **one file's source as a plain string** (a script, or a pytest
+module). There are two ways to get it, picked with `--mode` / `mode=`:
+
+- **`agent`**: each step is a single `jaz.invoke`. The spec, the previous script/tests and the
+  `RunReport` are keyword inputs (the agent sees their `str()`), `ReturnType(str)` fixes what
+  comes back, the values every step shares (`constraints`, plus the optional `run_checks`
+  tool) are bound with `jaz.scope`, and `BudgetPool` / `IterationLimit` cap spend and turns.
+  This suits strong hosted models.
+- **`direct`**: each step is one plain chat completion that asks for the file in a single
+  fenced `` ```python `` block, which is then extracted (see below). There is no REPL, so
+  nothing can go wrong in it; this is what small and local models (llama-3.1-8B, qwen2.5-coder
+  via Ollama / LM Studio / vLLM) need.
+- **`auto`** (the default): `direct` when the backend looks local, `agent` otherwise. "Looks
+  local" means a custom `--api-base`/`api_base`/`base_url`, a LiteLLM `ollama/...`,
+  `ollama_chat/...`, `lm_studio/...`, `hosted_vllm/...`, `vllm/...` or `llamafile/...` route, or
+  the SGLang backend. And in `auto`, if the agent REPL itself fails a step (the model raises,
+  never returns, trips on a forbidden builtin), the run switches to `direct` for the rest of
+  the run and says so.
+
+**Why `auto` and not plain `agent`:** the agent REPL is a restricted sandbox (no imports, no
+`compile`/`exec`/`eval`) and expects the model to follow a code-only protocol. Strong models do;
+small ones don't, and a failed agent round on a slow local model costs minutes. A plain chat
+completion with a fenced block is the format every chat model already knows. `agent` stays the
+default for hosted models because it makes the model's output typed (`ReturnType(str)`) and
+gives you JAZ's hooks, tracing and budgets for free.
+
+### What the agent steps tell the model
+
+Every agent step is told to return the file on its **first turn** in a raw string
+(`source = r'''...'''` then `return source`), and **not** to `import`, call
+`compile`/`exec`/`eval`, run or test anything in the REPL (the forge runs all checks itself), or
+`raise`. A raw string matters: a regex such as `\w` or a `\n` in the generated code would
+otherwise be corrupted or raise `SyntaxWarning`.
+
+When a small model does it anyway, forge coaches it instead of letting it spiral:
+
+- `ImportError ... forbidden in the REPL`, `NameError: name 'compile' is not defined` and the
+  like get a one-line corrective instruction appended to the REPL feedback ("imports are not
+  available; put the whole file in a raw string and `return source` now").
+- A bare `raise Exception("Cannot import modules in the REPL")` (the model giving up) is turned
+  back into a turn, twice per step, with "do not `raise`; return your best attempt".
+- A step that dies anyway tells the next attempt why (`previous_attempt_problem`).
+- `SyntaxWarning`s that model-written REPL code triggers are captured into
+  `result.repl_warnings` instead of printed on your terminal.
+- The per-step turn cap defaults to **6** (was 15): a step that goes right takes 1-2 turns, and
+  on a slow local model each wasted turn is minutes.
+- When a round fails inside the agent, `jaz-forge` prints
+  `hint: the model struggled with the agent REPL; try --mode direct, ...`.
+
+### How direct mode extracts the file
+
+`extract_code` takes the **largest** fenced block tagged `python`/`py`; else the largest
+untagged block; else any block. A reply cut off mid-block still yields its code. With no fence
+at all the whole reply is used, minus leading chatter lines if that makes it compile. Prose
+before or after the block is ignored. An empty reply is a failed iteration (not a crash), with
+the hint that a larger or code-tuned model may do better.
+
+Budgets (`--max-calls`, `--max-cost`) cover both modes: forge meters the backend and gives each
+agent step a `BudgetPool` with what is left.
+
+Any configured backend works: `jaz.configure(llm=...)`, a surrounding `jaz.ConfigOverride`, or
+`llm=` on the call.
+
+## How a candidate is judged
+
+Each round writes the script and its tests to a fresh temp directory and runs these checks
+(`jaz-forge check` runs the same ones):
+
+| check | passes when | notes |
+|---|---|---|
+| `syntax` | both files compile | if not, the rest are skipped |
+| `imports` | only allowed imports (when a dependency constraint is set) | names each offending module with file and line |
+| `smoke` | the script exits 0 | see below; the report shows the command, exit code, stdout and stderr |
+| `pytest` | every test passes | |
+| `ruff` | no *real errors* | advisory otherwise, see below |
+| `mypy` | (opt-in, `--typecheck`) | |
+| `security` | the script has no ruff `S` (bandit) findings, see below | script only; on by default, `--no-security-check` skips it; needs ruff |
+
+### The smoke run, and why it is not just `python script.py`
+
+A bare run of an argparse CLI that requires a file exits 2, which says nothing about whether the
+script works, and it made every round fail with no way for the model to know why. So:
+
+- **You pass `--run-arg ARG ...` (or `Constraints(smoke_args=[...])`):** exactly
+  `python script.py ARG ...` is run, and must exit 0. `--run-arg` with nothing else cannot
+  express "no arguments"; pass `smoke_args=()` in Python for a forced bare run.
+- **Otherwise (the default):** if the script imports `argparse`/`optparse`/`click`/`typer`/
+  `fire`/`docopt`, the smoke run is `python script.py --help`, which exits 0 for any argument
+  parser and proves the script starts, imports and builds its parser. Otherwise it is a bare
+  `python script.py`, so a script that reads `sys.argv` must print usage and exit 0 when given
+  none.
+
+The contract is part of the `constraints` text every step sees ("Smoke run: ..."), so the model
+knows how the script will be started *before* it writes it. Behaviour beyond `--help` is the
+tests' job (they call `main(argv)`), which is why the prompts ask for a testable `main(argv=None)`.
+When the smoke run fails, the feedback is: the command that ran, `exit code: N`, stdout and
+stderr, plus one sentence on the rule it broke.
+
+### Lint is advisory
+
+Small models produce unused imports and long lines constantly; letting ruff fail the round
+meant no round ever passed. By default the ruff findings are **in the report** (so the model
+sees them when it repairs something else) but do **not fail the check**, except ruff's
+real-error rules `E9`, `F63`, `F7` and `F82` (syntax errors, invalid comparisons, undefined
+names), which still do. `--strict-lint` / `strict_lint=True` fails on any finding; `--no-lint`
+skips ruff. A round with only advisory findings counts as passed.
+
+### Automatic safe lint fixes
+
+When ruff is installed (and lint is on), `ruff check --fix` (safe fixes only, never
+`--unsafe-fixes`; unused imports, import sorting, ...) runs on each candidate **before** it is
+judged, and the cleaned source is what is checked, recorded and written. Only files the model
+wrote are touched: in `generate`, the script and tests; in `improve`, the script and the new
+`extra` tests. Your locked tests (and, while characterization tests are being written, the
+original script) are never modified. With no ruff, or if it fails, the fix is skipped.
+
+### Which step repairs what
+
+Each repair round asks the model to look at the tests first when they may be at fault: pytest
+failed (this includes a test file with no `test_*` functions, which pytest reports as exit code
+5), the tests have a syntax error, or ruff/mypy report findings in the tests file. If the last
+two rounds failed pytest on exactly the same tests, the test-repair step is told so (the script
+did not fix it, so suspect the tests: Unix-only paths, files outside `tmp_path`, wrong
+expectations). If the only failures are lint/type findings in the tests file, the script is
+left alone. In `improve` the same logic applies to the new tests only; locked tests never change.
+
+pytest runs with `--tb=short`, and each check's output in a repair prompt is capped at 6,000
+characters (head and tail kept, `[... truncated N characters ...]` in between, the pytest
+`short test summary info` block always kept) so a failure cannot overflow a small model's
+context. The test-writing prompts also ask for `tmp_path` and `pathlib` paths so tests pass on
+Windows and Linux.
+
+### Security check
+
+By default the **script** (never the test files, where `assert` and fixture strings would trip
+the rules) is checked with ruff's bandit rules: `ruff check --select S --ignore
+S110,S112,S404,S603`. A finding fails the round and goes back to the model in the report, which
+repairs the script (the tests are not rewritten for a security-only failure). The ignored
+rules are `S110`/`S112` (`try: ... except: pass/continue`, ordinary error handling in CLIs) and
+`S404`/`S603` (importing and calling `subprocess` with a list of arguments). Still enforced are,
+among others, `shell=True` (`S602`), `os.system` (`S605`), partial executable paths (`S607`),
+`eval`/`exec`/`pickle`/unsafe `yaml.load` (`S307`, `S301`, `S506`), SQL built by string
+formatting (`S608`), hardcoded passwords and secrets (`S105`-`S107`), weak hashes and random
+(`S324`, `S311`), hardcoded temp paths (`S108`), disabled TLS verification (`S501`), unsafe
+XML (`S314`-`S320`), `tarfile.extractall` (`S202`), binding `0.0.0.0` (`S104`) and `assert` in
+a script (`S101`). The script prompts carry matching secure-coding rules.
+
+`--no-security-check` (or `security_check=False`) turns it off; without ruff installed it is
+skipped.
+
+### Best-so-far
+
+Rounds can get worse (a repair that fixes the logic but breaks the syntax). Every report has a
+score: failed checks weighted `syntax` 1000 > `imports` 100 > `smoke` / `pytest` 10 (pytest plus
+its failing-test count, up to 9) > `ruff` / `mypy` 1. Repairs start from the **best-scoring**
+candidate so far (ties go to the latest), and when that is not the latest the model is told
+("attempt #5 made things worse and was discarded; you are fixing attempt #3"). If nothing
+passes, `result.candidate` (and `--write-failed`) is the best candidate, not the last one;
+`result.best_index` and the summary say which round it was.
+
+Each round's raw model replies are saved as `replies.txt` in `--history-dir`, so you can see
+exactly what the model wrote around its code block.
+
+## Docker sandbox
+
+`jaz-forge generate`, `improve` and `check` run **only the steps that execute generated code**,
+the `smoke` run and `pytest`, in a hardened container. The static checks (`syntax`, `imports`,
+`ruff`, `mypy`) only read the source and stay on the host, with your tool versions and speed.
+Each container is started with `docker run --rm` and:
+
+- `--network=none`, a `--read-only` root filesystem and a 256 MB `--tmpfs /tmp` (pytest's
+  `tmp_path` lives there, via `--basetemp=/tmp/pytest-tmp`);
+- the temporary workspace mounted **read-only** at `/work` (`-v <dir>:/work:ro -w /work`);
+- `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user 65534:65534`;
+- `--pids-limit=256`, `--memory=1g`, `--cpus=2`;
+- none of your environment variables: only `PYTHONDONTWRITEBYTECODE`, `PYTHONIOENCODING`,
+  `PYTHONPATH`, `HOME=/tmp` and `TMPDIR=/tmp`.
+
+**One container per check run.** The smoke run and pytest of one `run_checks` call (one
+iteration) share a single container: it is started detached (`docker run --detach ... python -c
+"sleep"`), each check runs inside it with `docker exec` and keeps its own timeout and its own
+result, `/tmp` is emptied between the two so nothing the smoke run left there reaches pytest,
+and `docker rm -f` removes it when the checks are done. If a check times out, its process may
+still be running inside the container, so that container is thrown away and a fresh one is
+started for the next check. The container is also removed on a failure or Ctrl+C. If the
+syntax check fails, nothing executes the code and no container is started.
+
+Every container gets a unique `--name jaz-forge-<id>`; on a timeout (or Ctrl+C) forge runs
+`docker rm -f <name>`, so none is left running.
+
+**Before the first model call** (and before `check` runs anything) forge verifies that the
+`docker` CLI is on `PATH` and `docker info` succeeds, and that the image exists. If Docker is
+missing or stopped, the run stops at once with a message that says to start Docker Desktop /
+the daemon or pass `--nosandbox`: no LLM calls are wasted.
+
+The default image is `jaz-forge-sandbox:py312`. If it does not exist forge builds it once from
+`FROM python:3.12-slim` + `pip install pytest` (one status line explains the pause; it needs
+network access for that first build only). `--sandbox-image IMAGE` uses your own image, which
+must already exist and contain `python` and `pytest` (and any packages the script may import:
+the default image has the standard library and pytest only, so scripts that need third-party
+packages need a custom image, or `--nosandbox`). The sandbox's Python is the image's (3.12 by
+default), not the one running forge.
+
+Differences you will notice: the script cannot write into its own directory (it is read-only;
+write to `tmp_path` / `/tmp`), has no network, and cannot see your files. Containers are only
+as strong as Docker's isolation; this is not a guarantee against a runtime or kernel bug.
+
+```
+jaz-forge generate "..." -o tool.py                       # sandboxed (default)
+jaz-forge generate "..." -o tool.py --sandbox-image my/py:3.13
+jaz-forge generate "..." -o tool.py --nosandbox           # as before: local subprocess
+jaz-forge generate "..." -o tool.py --no-sandbox          # same thing
+```
+
+**Windows 11.** Install Docker Desktop (WSL 2 backend), start it and wait for "Engine running".
+Keep running `jaz-forge` from PowerShell as usual: only the `smoke` and `pytest` steps go
+through `docker run`, and the CLI itself stays on Windows. forge's temporary workspace is under
+`%TEMP%` (inside your user profile), which Docker Desktop shares with its Linux VM by default,
+so the `-v C:\Users\...\Temp\jaz-forge-xxxx:/work:ro` mount works without setup. The first
+run builds the image (a short pull of `python:3.12-slim`); after that it is instant. If you
+see "Docker is installed but its daemon is not reachable", Docker Desktop is not running yet.
+On a Linux host with SELinux enforcing, forge adds the `z` label to the mount automatically.
+
+From Python the default is unchanged, for backward compatibility:
+`generate(..., sandbox="docker", sandbox_image=None)`, `improve(...)` and
+`run_checks(..., sandbox="docker")` opt in, and a missing Docker raises
+`jaz.forge.SandboxError` before any model call (`jaz.forge.ensure_docker_sandbox()` runs the
+preflight on its own).
+
+## Python API
+
+```python
+import jaz
+from jaz.forge import Constraints, generate, improve, run_checks
+from jaz.llm import LiteLLM
+
+jaz.configure(llm=LiteLLM(model="openai/gpt-5-mini"))   # needs OPENAI_API_KEY
+
+result = generate(
+    "A CLI that prints the N most common words in a text file. "
+    "Usage: python wordfreq.py FILE [-n N]; with no FILE, print usage and exit 0.",
+    script_name="wordfreq.py",
+    constraints=Constraints(python_version="3.12", allowed_dependencies=[]),
+    max_iterations=10,      # first attempt included
+    cost_budget=1.00,      # USD for the whole run (BudgetPool); or calls_budget=
+    timeout=60,            # seconds per subprocess
+)
+print(result.summary())               # status + one line per iteration
+for name, source in result.files().items():
+    open(name, "w").write(source)     # wordfreq.py, test_wordfreq.py
+result.save_history("forge_history")  # every iteration's files + report + history.json
+
+# Improve an existing script; its tests are locked.
+better = improve(
+    open("wordfreq.py").read(),
+    open("test_wordfreq.py").read(),
+    goal="Add a --min-length option that skips shorter words.",
+    script_name="wordfreq.py",
+    tests_name="test_wordfreq.py",
+)
+# better.files() -> {"wordfreq.py": ..., "test_wordfreq_extra.py": ...}
+
+# The harness alone, no model:
+report = run_checks(open("wordfreq.py").read(), open("test_wordfreq.py").read(),
+                    script_name="wordfreq.py")
+print(report.passed, report)
+```
+
+`generate` / `improve` options: `llm`, `mode` (`"auto"` | `"agent"` | `"direct"`),
+`max_iterations`, `max_agent_turns` (agent mode, per step, default 6), `cost_budget`, `calls_budget` (default 30 LLM calls), `timeout`, `run_script`, `lint` (ruff, on by
+default when installed), `typecheck` (mypy, off by default), `python` (interpreter for the
+checks; it needs pytest), `self_check` (give the agent a `run_checks(script, tests)` tool so
+it can test inside its own step before returning) and `on_iteration` (a progress callback).
+
+`result.hints` holds plain-words advice (e.g. try `mode="direct"`) and
+`result.iterations[i].mode` says how each round was driven.
+
+`result.status` is one of `"passed"`, `"max_iterations"`, `"budget_exhausted"` or
+`"llm_error"` (a provider error such as a bad key; the message is in `result.error`).
+`result.candidate` is the last passing candidate, else the latest one produced.
+`improve` without tests first writes *characterization* tests that pin the script's current
+behavior (repairing only the tests until they pass against the original), then locks them;
+they come back in `result.generated_locked_tests` and `result.files()`.
+
+## Command line
+
+Installing JAZ puts `jaz-forge` on `PATH` (also `python -m jaz.forge`).
+
+```bash
+export OPENAI_API_KEY=sk-...                 # or the key for whichever provider you use
+export JAZ_FORGE_MODEL=openai/gpt-5-mini     # or pass --model each time
+
+# a local model (LM Studio / Ollama / vLLM): direct mode is picked automatically
+jaz-forge generate "A CLI that prints the N most common words in a file" -o wordfreq.py \
+    --stdlib-only --model openai/llama-3.1-8b-instruct --api-base http://HOST:1234/v1 \
+    --mode direct --max-calls 30 --llm-timeout 900
+
+# spec -> script.py + test_script.py, iterating until green
+jaz-forge generate "A CLI that prints the N most common words in a text file" \
+    -o wordfreq.py --python-version 3.12 --stdlib-only --max-cost 1.00 \
+    --history-dir forge_history
+
+# refactor / extend in place (originals saved as *.bak); your tests stay locked
+jaz-forge improve wordfreq.py --tests test_wordfreq.py \
+    --goal "Add a --min-length option that skips shorter words"
+
+# no tests yet? characterization tests are generated and locked first
+jaz-forge improve legacy_tool.py --goal "Split main() into small functions"
+
+# just run the checks, no model
+jaz-forge check wordfreq.py --tests test_wordfreq.py
+```
+
+Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS` (default 900; `0` = the provider's default), `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
+(repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations` (default 10), `--max-turns` (agent mode, default 6),
+`--max-cost`, `--max-calls` (default 30; `0` = unlimited), `--timeout`, `--nosandbox` / `--no-sandbox`, `--sandbox-image IMAGE`, `--no-run`, `--no-lint`, `--no-security-check`, `--strict-lint`, `--typecheck`,
+`--self-check`, `--spec-file FILE`, `--tests-out PATH`, `--write-failed` (by default nothing
+is written unless every check passed), `--goal-file FILE` (read the `improve` goal from a
+text/Markdown file; cannot be combined with `--goal`), `--api-base URL` (local OpenAI-compatible server) and
+`--model copilot:<id>` (GitHub Copilot backend; needs the `copilot` extra). The exit code is
+0 when everything passed, 1 otherwise.
+
+Starting a new script? `docs/spec-template.md` is a reusable spec template (purpose, CLI
+interface, behavior, output and exit codes, dependencies, edge cases, required tests); fill
+it in and pass it with `jaz-forge generate --spec-file docs/spec-template.md`.
+
+## Local servers: API keys and strict chat templates
+
+**API key.** The `openai/...` route refuses to send a request without some key, even to a local
+server that ignores it. `jaz-forge` picks the key in this order: `--api-key KEY`; then the
+provider's exported variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...) or a key stored by the
+`jaz` console's `/login`; then, **only when `--api-base` is given** and none of those exists, the
+placeholder `local`. Without `--api-base` no placeholder is ever sent, so a missing key for a
+hosted provider still fails with the provider's own error.
+
+**Strict chat templates.** Agent mode sends two `user` messages on its first turn (the task,
+then the `<return_type>` block). Mistral's chat template, as LM Studio applies it, rejects
+that: *conversation roles must alternate user and assistant roles*. JAZ's `LiteLLM` backend now
+merges runs of same-role messages before sending (system messages into one leading message,
+consecutive plain user or assistant messages joined with a blank line; tool calls and tool
+results are left untouched). It is on by default; `LiteLLM(..., normalize_messages=False)`
+sends the list exactly as the agent built it. Direct mode sends one system and one user message,
+so it never had the problem.
+
+## Live progress
+
+While a run is going, `jaz-forge` shows what it is doing on `stderr`, so a slow model call
+(20-120 s) or a check run is visibly underway:
+
+```
+/ [2/5] repairing script (after failed pytest) (direct)... 14.2s
+```
+
+The line is an ASCII spinner (`| / - \`), the iteration `i/max`, the current step
+(`generating script`, `generating tests`, `improving script`, `writing new tests`,
+`repairing script (after failed ...)`, `running checks (smoke|pytest|ruff|mypy)`), the mode
+and a live timer for the current step. It is redrawn about five times a second and wiped
+before each permanent result line.
+
+When a phase finishes (the next phase starts, or the round's result is printed) it is kept as a
+permanent line with the time it took, so you can see how long each phase ran:
+
+```
+  [1/10] generating script (direct): 14.2s
+  [1/10] generating tests (direct): 18.0s
+  [1/10] running checks (direct): 0.6s
+[1] generate (direct): all checks passed (32.8s: script 14.2s, tests 18.0s, checks 0.6s)
+```
+
+The `running checks (...)` sub-steps count as one phase. The round's result line and the final
+`status:` summary add the same per-phase breakdown in parentheses.
+
+It is drawn only when `stderr` is a terminal. When output is piped or redirected, the same
+finished-phase lines are printed, with no `\r` frames. `--no-progress` (or
+`-q`) turns it off. Only plain ASCII is used, so Windows PowerShell with a legacy code page
+cannot fail on it.
+
+From Python, pass `on_phase=` to `generate` / `improve`: it receives a
+`jaz.forge.PhaseEvent(iteration, max_iterations, mode, label)` whenever the run moves to a
+new step.
+
+## Example
+
+[`examples/forge_script.py`](../examples/forge_script.py) generates a word-frequency CLI.
+`python examples/forge_script.py --offline` runs it with a scripted stand-in model (no key)
+so you can see a failed first attempt and its repair; set `JAZ_FORGE_MODEL` to use a real
+one.
+
+## Limitations
+
+- With `--nosandbox` (and in the Python API unless `sandbox="docker"`), isolation is a
+  subprocess, not a sandbox; the Docker sandbox needs Docker and covers only the smoke run and
+  pytest (see above).
+- The checks run on one interpreter; `python_version` is told to the model, not enforced.
+  Pass `python=` / run forge under the version you target.
+- Allowed dependencies are checked statically from top-level imports; they are not
+  installed for you. The interpreter running the checks must already have them.
+- A script must be importable without side effects and its smoke run must exit 0 (use
+  `--run-arg` or `--no-run` for scripts that need input; argparse scripts are smoke-run
+  with `--help`).
+- Model-written tests can still be wrong; repairs are told never to weaken a test, and in
+  improve mode your locked tests are the real guard.

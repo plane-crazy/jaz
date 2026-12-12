@@ -496,6 +496,44 @@ with jaz.ConfigOverride(llm=MockLLM(scripted)):
 
 The configured model id is sent verbatim: JAZ neither strips nor rewrites a `provider/` prefix, so write the id the backend's own documentation uses. A backend is chosen by configuring it, not by prefixing the model — the prefix tells the configured backend which provider to route to, and a backend that does not route (`SGLangLLM`) sends the id to its own server verbatim.
 
+## Script forge: generate, test and improve Python scripts
+
+`jaz.forge` (and the `jaz-forge` command) turns a natural-language spec into a complete
+Python script **plus pytest tests**, runs them in a temporary directory (smoke run, pytest,
+and ruff/mypy when installed), and feeds failures back to the model until everything
+passes or an iteration/cost limit is hit, keeping every iteration. `improve` refactors or
+extends an existing script while its tests, locked, stay green.
+
+```bash
+export JAZ_FORGE_MODEL=openai/gpt-5-mini OPENAI_API_KEY=sk-...
+jaz-forge generate "A CLI that prints the N most common words in a file" -o wordfreq.py --max-cost 1
+jaz-forge improve wordfreq.py --tests test_wordfreq.py --goal "Add a --min-length option"
+```
+
+```python
+from jaz.forge import Constraints, generate
+
+result = generate("...spec...", constraints=Constraints(allowed_dependencies=[]),
+                  max_iterations=10, cost_budget=1.0)
+print(result.summary()); print(result.files().keys())
+```
+
+Argparse scripts are smoke-run with `--help` (or your `--run-arg`s), lint is advisory unless
+`--strict-lint`, and a failed run keeps and returns its best candidate, not its last.
+
+`--mode auto` (the default) drives a hosted model as a JAZ agent, and a local one (any
+`--api-base`, `ollama/...`, `lm_studio/...`) with a plain chat completion that returns the file in a
+fenced block, which small models handle far better; `--mode agent|direct` forces either:
+
+```bash
+jaz-forge generate "..." -o tool.py --model openai/llama-3.1-8b-instruct \
+    --api-base http://HOST:1234/v1 --mode direct --max-calls 30
+```
+
+`jaz-forge` runs the generated code's smoke run and tests in a network-less Docker container by
+default; `--nosandbox` runs them in a local subprocess instead (process isolation, not a
+security sandbox). By default the generated script is also checked for insecure patterns with ruff's bandit rules (the `security` check; `--no-security-check` turns it off). Full guide: [docs/forge.md](docs/forge.md).
+
 ## Architecture
 
 ```

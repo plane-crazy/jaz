@@ -29,6 +29,7 @@ dependencies = [
 
 [project.scripts]
 jaz = "jaz._console:main"
+jaz-forge = "jaz.forge._cli:main"
 
 [project.optional-dependencies]
 tracing = [
