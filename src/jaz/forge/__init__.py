@@ -35,7 +35,7 @@ There is also a command line, ``jaz-forge`` (or ``python -m jaz.forge``).
    forge inside a container or VM.
 """
 
-from ._forge import generate, improve, write_script, write_tests
+from ._forge import DEFAULT_MAX_CALLS, generate, improve, write_script, write_tests
 from ._runner import run_checks, scrubbed_env
 from ._sandbox import SandboxError, ensure_docker_sandbox
 from ._types import (
@@ -49,6 +49,7 @@ from ._types import (
 )
 
 __all__ = [
+    "DEFAULT_MAX_CALLS",
     "Candidate",
     "CheckResult",
     "Constraints",

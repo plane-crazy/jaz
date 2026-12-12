@@ -34,6 +34,11 @@ _WARNING = (
     "this is not a security sandbox."
 )
 
+#: Defaults of the command line (Brock's usual settings for slow local models).
+DEFAULT_MAX_CALLS = 30
+DEFAULT_LLM_TIMEOUT = 900.0
+
+
 #: What the command line does when neither ``--nosandbox`` nor ``--no-sandbox`` is given:
 #: run the smoke run and pytest in a Docker container. (The Python API's own default is
 #: ``"none"``, for backward compatibility.)
@@ -162,9 +167,10 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--llm-timeout",
         type=float,
-        default=None,
+        default=DEFAULT_LLM_TIMEOUT,
         metavar="SECONDS",
-        help="timeout of each LLM request (useful with slow local models)",
+        help="timeout of each LLM request, in seconds (default 900; 0 = the provider's own "
+        "default). Useful with slow local models",
     )
     p.add_argument("--max-iterations", type=int, default=10)
     p.add_argument(
@@ -177,7 +183,10 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         "--max-cost", type=float, default=None, help="USD budget for the whole run"
     )
     p.add_argument(
-        "--max-calls", type=int, default=None, help="LLM-call budget for the run"
+        "--max-calls",
+        type=int,
+        default=DEFAULT_MAX_CALLS,
+        help="LLM-call budget for the run (default 30; 0 = unlimited)",
     )
     p.add_argument("--timeout", type=float, default=60.0, help="seconds per subprocess")
     p.add_argument(
@@ -319,7 +328,8 @@ def _common_kwargs(
         "max_iterations": args.max_iterations,
         "max_agent_turns": args.max_turns or None,
         "cost_budget": args.max_cost,
-        "calls_budget": args.max_calls,
+        # 0 means unlimited; the parser default is DEFAULT_MAX_CALLS.
+        "calls_budget": args.max_calls or None,
         "timeout": args.timeout,
         "run_script": not args.no_run,
         "lint": not args.no_lint,

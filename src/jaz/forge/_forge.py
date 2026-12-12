@@ -71,6 +71,9 @@ Mode = Literal["auto", "agent", "direct"]
 #: the file at once); on a slow local model each wasted turn costs minutes, so 6 is generous.
 DEFAULT_MAX_AGENT_TURNS = 6
 
+#: Default LLM-call budget for a whole run (``calls_budget``); ``None`` = unlimited.
+DEFAULT_MAX_CALLS = 30
+
 _AGENT_HINT = (
     "the model struggled with the agent REPL; try --mode direct, which asks for the file in "
     "a fenced code block instead (the model raised, tried to import/compile there, or "
@@ -633,7 +636,8 @@ _COMMON_DOC = """
         max_iterations: Total iterations, the first included.
         max_agent_turns: Per-step cap on agent turns (agent mode); ``None`` = no cap.
         cost_budget: USD ceiling for the whole run (needs a backend that reports cost).
-        calls_budget: LLM-call ceiling for the whole run, both modes.
+        calls_budget: LLM-call ceiling for the whole run, both modes (default 30; ``None`` =
+            unlimited).
         timeout: Seconds per subprocess (smoke run, pytest, ruff, mypy).
         run_script: Whether to smoke-run the script.
         lint: Run ruff when it is installed; its findings are *advisory* (reported to the
@@ -667,7 +671,7 @@ def generate(
     max_iterations: int = 10,
     max_agent_turns: int | None = DEFAULT_MAX_AGENT_TURNS,
     cost_budget: float | None = None,
-    calls_budget: int | None = None,
+    calls_budget: int | None = DEFAULT_MAX_CALLS,
     timeout: float = 60.0,
     run_script: bool = True,
     lint: bool = True,
@@ -783,7 +787,7 @@ def improve(
     max_iterations: int = 10,
     max_agent_turns: int | None = DEFAULT_MAX_AGENT_TURNS,
     cost_budget: float | None = None,
-    calls_budget: int | None = None,
+    calls_budget: int | None = DEFAULT_MAX_CALLS,
     timeout: float = 60.0,
     run_script: bool = True,
     lint: bool = True,

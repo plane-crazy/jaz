@@ -298,7 +298,7 @@ print(report.passed, report)
 ```
 
 `generate` / `improve` options: `llm`, `mode` (`"auto"` | `"agent"` | `"direct"`),
-`max_iterations`, `max_agent_turns` (agent mode, per step, default 6), `cost_budget`, `calls_budget`, `timeout`, `run_script`, `lint` (ruff, on by
+`max_iterations`, `max_agent_turns` (agent mode, per step, default 6), `cost_budget`, `calls_budget` (default 30 LLM calls), `timeout`, `run_script`, `lint` (ruff, on by
 default when installed), `typecheck` (mypy, off by default), `python` (interpreter for the
 checks; it needs pytest), `self_check` (give the agent a `run_checks(script, tests)` tool so
 it can test inside its own step before returning) and `on_iteration` (a progress callback).
@@ -324,7 +324,7 @@ export JAZ_FORGE_MODEL=openai/gpt-5-mini     # or pass --model each time
 # a local model (LM Studio / Ollama / vLLM): direct mode is picked automatically
 jaz-forge generate "A CLI that prints the N most common words in a file" -o wordfreq.py \
     --stdlib-only --model openai/llama-3.1-8b-instruct --api-base http://HOST:1234/v1 \
-    --mode direct --max-calls 30 --llm-timeout 300
+    --mode direct --max-calls 30 --llm-timeout 900
 
 # spec -> script.py + test_script.py, iterating until green
 jaz-forge generate "A CLI that prints the N most common words in a text file" \
@@ -342,9 +342,9 @@ jaz-forge improve legacy_tool.py --goal "Split main() into small functions"
 jaz-forge check wordfreq.py --tests test_wordfreq.py
 ```
 
-Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS`, `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
-(repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations`, `--max-turns` (agent mode, default 6),
-`--max-cost`, `--max-calls`, `--timeout`, `--nosandbox` / `--no-sandbox`, `--sandbox-image IMAGE`, `--no-run`, `--no-lint`, `--no-security-check`, `--strict-lint`, `--typecheck`,
+Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS` (default 900; `0` = the provider's default), `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
+(repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations` (default 10), `--max-turns` (agent mode, default 6),
+`--max-cost`, `--max-calls` (default 30; `0` = unlimited), `--timeout`, `--nosandbox` / `--no-sandbox`, `--sandbox-image IMAGE`, `--no-run`, `--no-lint`, `--no-security-check`, `--strict-lint`, `--typecheck`,
 `--self-check`, `--spec-file FILE`, `--tests-out PATH`, `--write-failed` (by default nothing
 is written unless every check passed), `--goal-file FILE` (read the `improve` goal from a
 text/Markdown file; cannot be combined with `--goal`), `--api-base URL` (local OpenAI-compatible server) and

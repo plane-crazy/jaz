@@ -45,6 +45,10 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   tests pass on Windows and Linux.
 - forge prompts: test-writing rules ask for negative, boundary and filter-exclusion
   fixtures that genuinely exercise the branch under test rather than passing trivially.
+- `jaz-forge` defaults: `--max-calls` is now 30 (was unlimited; `--max-calls 0` restores
+  unlimited) and `--llm-timeout` is now 900 seconds (was the provider's default; `--llm-timeout
+  0` restores it). `--max-iterations` stays 10. In the Python API `calls_budget` now defaults
+  to 30 (`None` = unlimited); the LLM request timeout is a property of the backend you pass.
 - Docker sandbox: the smoke run and pytest of one iteration now share **one** ephemeral
   container (started detached, run with `docker exec`, removed with `docker rm -f` afterwards,
   including on failure, timeout or Ctrl+C) instead of one container each. `/tmp` is cleared
