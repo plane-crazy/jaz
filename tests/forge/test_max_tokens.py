@@ -63,7 +63,14 @@ def built(monkeypatch: pytest.MonkeyPatch, tmp_path):
     """Record the ``max_tokens`` the CLI hands to ``_build_llm``; no model is called."""
     seen: list[int | None] = []
 
-    def fake_build(model, api_base, llm_timeout=None, api_key=None, max_tokens=None):
+    def fake_build(
+        model,
+        api_base,
+        llm_timeout=None,
+        api_key=None,
+        max_tokens=None,
+        reasoning_effort=None,
+    ):
         seen.append(max_tokens)
         return object()
 

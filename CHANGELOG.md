@@ -101,6 +101,12 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 - `jaz-forge --max-tokens N` (`generate`, `improve`, `pipeline`): caps how long a model reply may
   be, default 10000; `0` leaves the provider's own default. Negative or non-numeric values are
   rejected. The Copilot backend cannot take `max_tokens`, so it is ignored there with a note.
+- `jaz-forge --reasoning-effort {low,medium,high,off}` (`generate`, `improve`, `pipeline`),
+  default `medium`: asks reasoning models for that much reasoning. `off` sends no
+  `reasoning_effort` at all (`none` is a real effort value for some OpenAI models, so it is not
+  accepted as a synonym). Models that LiteLLM says do not take the parameter (for example
+  `gpt-4o`) get a note and the request is sent without it, instead of failing. The Copilot
+  backend receives it; `off` sends nothing there either.
 
 ## 0.2.1 — 2026-12-07
 

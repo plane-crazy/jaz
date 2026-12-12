@@ -41,6 +41,10 @@ DEFAULT_MAX_CALLS = 30
 DEFAULT_LLM_TIMEOUT = 900.0
 #: Longest reply the model may write in one request (``--max-tokens``); ``0`` = provider default.
 DEFAULT_MAX_TOKENS = 10_000
+#: Reasoning effort asked of models that reason (``--reasoning-effort``).
+DEFAULT_REASONING_EFFORT = "medium"
+#: Values ``--reasoning-effort`` accepts; ``off`` sends no ``reasoning_effort`` at all.
+REASONING_EFFORTS = ("low", "medium", "high", "off")
 
 
 #: What the command line does when neither ``--nosandbox`` nor ``--no-sandbox`` is given:
@@ -91,12 +95,35 @@ def _real_key_available(model: str) -> bool:
         return False
 
 
+def _reasoning_effort_problem(model: str, effort: str) -> str | None:
+    """Why ``model`` cannot take ``reasoning_effort=effort``, or ``None`` if LiteLLM accepts it.
+
+    LiteLLM refuses the parameter for models that do not reason (``gpt-4o``, older Claude...),
+    and the request would fail with ``UnsupportedParamsError``; asking it up front lets the
+    CLI leave the parameter out instead.
+    """
+    try:
+        import litellm
+
+        name, provider = litellm.get_llm_provider(model=model)[:2]
+        litellm.get_optional_params(
+            model=name, custom_llm_provider=provider, reasoning_effort=effort
+        )
+    except Exception as exc:  # noqa: BLE001 - any refusal means "do not send it"
+        text = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+        return text.split(". To drop", 1)[0].removeprefix(
+            "litellm.UnsupportedParamsError: "
+        )
+    return None
+
+
 def _build_llm(
     model: str | None,
     api_base: str | None,
     llm_timeout: float | None = None,
     api_key: str | None = None,
     max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
 ) -> BaseLLM:
     model = model or os.environ.get("JAZ_FORGE_MODEL")
     if not model:
@@ -114,7 +141,10 @@ def _build_llm(
                 "note: --max-tokens is not supported by the Copilot backend; ignored",
                 file=sys.stderr,
             )
-        return GitHubCopilotLLM(model=model.removeprefix("copilot:"))
+        copilot_params: dict[str, Any] = {}
+        if reasoning_effort and reasoning_effort != "off":
+            copilot_params["reasoning_effort"] = reasoning_effort
+        return GitHubCopilotLLM(model=model.removeprefix("copilot:"), **copilot_params)
     from ..llm import LiteLLM
 
     params: dict[str, Any] = {}
@@ -124,6 +154,16 @@ def _build_llm(
         params["timeout"] = llm_timeout
     if max_tokens:
         params["max_tokens"] = max_tokens
+    if reasoning_effort and reasoning_effort != "off":
+        problem = _reasoning_effort_problem(model, reasoning_effort)
+        if problem is None:
+            params["reasoning_effort"] = reasoning_effort
+        else:
+            print(
+                f"note: --reasoning-effort {reasoning_effort} is not sent: {model} does not "
+                f"accept it ({problem})",
+                file=sys.stderr,
+            )
     if api_key:
         params["api_key"] = api_key
     elif api_base and not _real_key_available(model):
@@ -183,6 +223,14 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         help="argument for the smoke run `python script.py ARG...` (repeatable)",
     )
     p.add_argument("--notes", default="", help="other requirements, in plain words")
+    p.add_argument(
+        "--reasoning-effort",
+        choices=REASONING_EFFORTS,
+        default=DEFAULT_REASONING_EFFORT,
+        help="reasoning effort for models that reason: low, medium, high (default medium), "
+        "or off to send no reasoning_effort at all. Models that do not reason ignore it "
+        "(with a note)",
+    )
     p.add_argument(
         "--max-tokens",
         type=_max_tokens_arg,
@@ -401,7 +449,12 @@ def _cmd_generate(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         )
     _prepare_sandbox(args)
     llm = llm or _build_llm(
-        args.model, args.api_base, args.llm_timeout, args.api_key, args.max_tokens
+        args.model,
+        args.api_base,
+        args.llm_timeout,
+        args.api_key,
+        args.max_tokens,
+        args.reasoning_effort,
     )
     display = ProgressDisplay(enabled=not (args.no_progress or args.quiet))
     display.start()
@@ -469,7 +522,12 @@ def _cmd_improve(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         )
     _prepare_sandbox(args)
     llm = llm or _build_llm(
-        args.model, args.api_base, args.llm_timeout, args.api_key, args.max_tokens
+        args.model,
+        args.api_base,
+        args.llm_timeout,
+        args.api_key,
+        args.max_tokens,
+        args.reasoning_effort,
     )
     display = ProgressDisplay(enabled=not (args.no_progress or args.quiet))
     display.start()
@@ -590,7 +648,12 @@ def _cmd_pipeline(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         return 2
     _prepare_sandbox(args)
     llm = llm or _build_llm(
-        args.model, args.api_base, args.llm_timeout, args.api_key, args.max_tokens
+        args.model,
+        args.api_base,
+        args.llm_timeout,
+        args.api_key,
+        args.max_tokens,
+        args.reasoning_effort,
     )
     display = ProgressDisplay(enabled=not (args.no_progress or args.quiet))
     display.start()
