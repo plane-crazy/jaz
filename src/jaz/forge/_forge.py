@@ -24,6 +24,7 @@ feed the report back.
 
 from __future__ import annotations
 
+import ast
 import logging
 import re
 import time
@@ -244,6 +245,29 @@ class _Run:
             tests=fixed.get(self.tests_name, candidate.tests),
         )
 
+    def keep_tests_if_wiped(
+        self, previous: str, new: str, *, allow_empty: bool = False
+    ) -> str:
+        """``new``, unless it would wipe tests that ``previous`` had: then ``previous``.
+
+        A test-repair step sometimes returns the script, or a file with no ``test_*``
+        functions, and overwriting the test file with it loses every test (pytest then exits
+        5). If ``previous`` had tests and ``new`` has none, the previous file is kept. If
+        ``previous`` had no tests, any replacement is allowed. ``allow_empty`` (improve mode's
+        extra tests) lets the ``# no new tests`` answer through.
+        """
+        if not has_pytest_tests(previous) or has_pytest_tests(new):
+            return new
+        if allow_empty and is_empty_tests(new):
+            return new
+        note = (
+            "a test-repair step returned a file with no test_* functions; the previous "
+            "tests were kept"
+        )
+        if note not in self.hints:
+            self.hints.append(note)
+        return previous
+
     def _self_check_tool(self) -> Callable[[str, str], RunReport]:
         run = self
 
@@ -366,6 +390,34 @@ class _Run:
     def _hint(self, text: str) -> None:
         if text not in self.hints:
             self.hints.append(text)
+
+
+def has_pytest_tests(source: str) -> bool:
+    """Whether ``source`` parses and defines at least one test pytest would collect.
+
+    That is a top-level ``def test_...`` / ``async def test_...``, or a top-level
+    ``class Test...`` with such a method. Unparsable source counts as having none.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return False
+
+    def is_test(node: ast.stmt) -> bool:
+        return isinstance(
+            node, ast.FunctionDef | ast.AsyncFunctionDef
+        ) and node.name.startswith("test")
+
+    for node in tree.body:
+        if is_test(node):
+            return True
+        if (
+            isinstance(node, ast.ClassDef)
+            and node.name.startswith("Test")
+            and any(is_test(m) for m in node.body)
+        ):
+            return True
+    return False
 
 
 def _phase_group(label: str) -> str:
@@ -735,13 +787,16 @@ def generate(
             assert c is not None
             tests = c.tests
             if _tests_suspect(report, run.tests_name) or not tests.strip():
-                tests = run.write(
-                    "repair_tests",
-                    spec=spec,
-                    script=c.script,
-                    tests=c.tests,
-                    report=report,
-                    note=_repeat_note(history),
+                tests = run.keep_tests_if_wiped(
+                    c.tests,
+                    run.write(
+                        "repair_tests",
+                        spec=spec,
+                        script=c.script,
+                        tests=c.tests,
+                        report=report,
+                        note=_repeat_note(history),
+                    ),
                 )
             if _only_tests_lint(report, run.tests_name):
                 # Only the tests have lint/type errors: the script passed, leave it alone.
@@ -859,11 +914,14 @@ def improve(
                     run.repair_failures = (
                         [c.name for c in prev.report.failed] if prev.report else []
                     )
-                    fixed = run.write(
-                        "fix_characterization",
-                        script=script,
-                        tests=prev.candidate.tests,
-                        report=prev.report,
+                    fixed = run.keep_tests_if_wiped(
+                        prev.candidate.tests,
+                        run.write(
+                            "fix_characterization",
+                            script=script,
+                            tests=prev.candidate.tests,
+                            report=prev.report,
+                        ),
                     )
                     return Candidate(script=script, tests=fixed)
 
@@ -912,14 +970,18 @@ def improve(
                 assert c is not None
                 extra = c.tests
                 if _tests_suspect(report, run.tests_name):
-                    extra = run.write(
-                        "improve_tests",
-                        goal=goal,
-                        script=c.script,
-                        locked_tests=tests,
-                        extra_tests=c.tests or None,
-                        report=report,
-                        note=_repeat_note(history),
+                    extra = run.keep_tests_if_wiped(
+                        c.tests,
+                        run.write(
+                            "improve_tests",
+                            goal=goal,
+                            script=c.script,
+                            locked_tests=tests,
+                            extra_tests=c.tests or None,
+                            report=report,
+                            note=_repeat_note(history),
+                        ),
+                        allow_empty=True,
                     )
                 if _only_tests_lint(report, run.tests_name):
                     return Candidate(script=c.script, tests=extra)

@@ -45,6 +45,12 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   tests pass on Windows and Linux.
 - forge prompts: test-writing rules ask for negative, boundary and filter-exclusion
   fixtures that genuinely exercise the branch under test rather than passing trivially.
+- Guard for test repair: if a test-repair step (`repair_tests`, `fix_characterization`, or the
+  repair of `improve`'s new tests) returns a file with no `test_*` functions, for example the
+  script pasted by mistake, while the previous test file had tests, the previous tests are
+  kept instead of being overwritten (pytest would otherwise collect 0 tests). A previous test
+  file that had no tests can still be replaced, and `# no new tests` stays allowed for
+  `improve`'s extra tests. A hint records when the guard fired.
 - `jaz-forge` defaults: `--max-calls` is now 30 (was unlimited; `--max-calls 0` restores
   unlimited) and `--llm-timeout` is now 900 seconds (was the provider's default; `--llm-timeout
   0` restores it). `--max-iterations` stays 10. In the Python API `calls_budget` now defaults
