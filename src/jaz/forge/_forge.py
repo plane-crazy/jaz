@@ -140,11 +140,37 @@ class _Run:
         self.hints: list[str] = []
         self.repl_warnings: list[str] = []
         self.replies: list[str] = []
+        self.phase_times: list[tuple[str, float]] = []
+        self._phase_group: str | None = None
+        self._phase_start = 0.0
 
     # --- checks -----------------------------------------------------------------
 
+    def mark_phase(self, label: str) -> None:
+        """Time the phases of the current round for ``Iteration.phase_times``.
+
+        Consecutive labels of one kind (``running checks`` and ``running checks (pytest)``)
+        are one phase. A phase ends when the next kind starts or the round is recorded.
+        """
+        group = _phase_group(label)
+        now = time.monotonic()
+        if group != self._phase_group:
+            self._close_phase(now)
+            self._phase_group, self._phase_start = group, now
+
+    def _close_phase(self, now: float) -> None:
+        if self._phase_group is not None:
+            self.phase_times.append((self._phase_group, now - self._phase_start))
+            self._phase_group = None
+
+    def take_phase_times(self) -> list[tuple[str, float]]:
+        self._close_phase(time.monotonic())
+        times, self.phase_times = self.phase_times, []
+        return times
+
     def phase(self, label: str) -> None:
         """Tell ``on_phase`` what is happening now; a callback's own error never stops a run."""
+        self.mark_phase(label)
         if self.on_phase is None:
             return
         try:
@@ -323,6 +349,16 @@ class _Run:
             self.hints.append(text)
 
 
+def _phase_group(label: str) -> str:
+    """The short name of the phase a label belongs to: ``script``, ``tests`` or ``checks``."""
+    if label.startswith("running checks"):
+        return "checks"
+    base = label.split(" (")[0]
+    if "script" in base or base.startswith("improv"):
+        return "script"
+    return "tests"
+
+
 _STEP_LABELS = {
     "write_script": "generating script",
     "write_tests": "generating tests",
@@ -383,6 +419,7 @@ def _record(
         replies=run.replies,
     )
     run.replies = []
+    it.phase_times = run.take_phase_times()
     history.append(it)
     if run.on_iteration is not None:
         run.on_iteration(it)

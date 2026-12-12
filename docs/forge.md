@@ -298,10 +298,23 @@ The line is an ASCII spinner (`| / - \`), the iteration `i/max`, the current ste
 (`generating script`, `generating tests`, `improving script`, `writing new tests`,
 `repairing script (after failed ...)`, `running checks (smoke|pytest|ruff|mypy)`), the mode
 and a live timer for the current step. It is redrawn about five times a second and wiped
-before each permanent result line, so the scrollback only holds the `[1] ...` results.
+before each permanent result line.
 
-It is drawn only when `stderr` is a terminal. When output is piped or redirected, each phase
-change is printed once as a plain line instead, with no `\r` frames. `--no-progress` (or
+When a phase finishes (the next phase starts, or the round's result is printed) it is kept as a
+permanent line with the time it took, so you can see how long each phase ran:
+
+```
+  [1/10] generating script (direct): 14.2s
+  [1/10] generating tests (direct): 18.0s
+  [1/10] running checks (direct): 0.6s
+[1] generate (direct): all checks passed (32.8s: script 14.2s, tests 18.0s, checks 0.6s)
+```
+
+The `running checks (...)` sub-steps count as one phase. The round's result line and the final
+`status:` summary add the same per-phase breakdown in parentheses.
+
+It is drawn only when `stderr` is a terminal. When output is piped or redirected, the same
+finished-phase lines are printed, with no `\r` frames. `--no-progress` (or
 `-q`) turns it off. Only plain ASCII is used, so Windows PowerShell with a legacy code page
 cannot fail on it.
 

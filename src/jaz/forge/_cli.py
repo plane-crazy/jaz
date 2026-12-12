@@ -232,8 +232,9 @@ def _progress(quiet: bool, display: ProgressDisplay | None = None):
             line = "failed: " + ", ".join(c.name for c in it.report.failed)
         else:
             line = "no candidate"
-        text = f"[{it.index}] {it.phase} ({it.mode}): {line} ({it.duration_s:.1f}s)"
+        text = f"[{it.index}] {it.phase} ({it.mode}): {line} ({it.timing()})"
         if display is not None:
+            display.finish_iteration()
             display.print(text)
         else:
             print(text, file=sys.stderr)

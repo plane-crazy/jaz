@@ -252,10 +252,21 @@ class Iteration:
     replies: list[str] = field(default_factory=list)
     #: How the model was driven this round: ``"agent"`` (a JAZ invoke) or ``"direct"``.
     mode: str = "agent"
+    #: Seconds spent in each phase of this round, in order, as ``(short name, seconds)``:
+    #: ``("script", 14.2)``, ``("tests", 18.0)``, ``("checks", 0.6)``. Empty when unknown.
+    phase_times: list[tuple[str, float]] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
         return self.report is not None and self.report.passed
+
+    def timing(self) -> str:
+        """``32.8s``, or with the phases: ``32.8s: script 14.2s, tests 18.0s, checks 0.6s``."""
+        total = f"{self.duration_s:.1f}s"
+        if not self.phase_times:
+            return total
+        parts = ", ".join(f"{name} {secs:.1f}s" for name, secs in self.phase_times)
+        return f"{total}: {parts}"
 
 
 @dataclass
@@ -316,7 +327,7 @@ class ForgeResult:
             else:
                 outcome = "failed: " + ", ".join(c.name for c in it.report.failed)
             lines.append(
-                f"  #{it.index} {it.phase} [{it.mode}]: {outcome} ({it.duration_s:.1f}s)"
+                f"  #{it.index} {it.phase} [{it.mode}]: {outcome} ({it.timing()})"
             )
         if self.error:
             lines.append(f"error: {self.error}")

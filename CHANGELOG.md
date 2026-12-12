@@ -45,6 +45,10 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   tests pass on Windows and Linux.
 - forge prompts: test-writing rules ask for negative, boundary and filter-exclusion
   fixtures that genuinely exercise the branch under test rather than passing trivially.
+- `jaz-forge` progress: each finished phase stays on screen as a permanent line with its
+  elapsed time (`  [1/10] generating script (direct): 14.2s`) instead of being wiped; the
+  per-round result line and the final summary add a per-phase breakdown
+  (`(32.8s: script 14.2s, tests 18.0s, checks 0.6s)`). `Iteration.phase_times` holds it.
 
 ## 0.2.1 — 2026-12-07
 

@@ -175,22 +175,28 @@ def test_thread_is_stopped_on_exception_and_keyboard_interrupt():
     assert not alive_progress_threads()
 
 
-def test_non_tty_prints_static_phase_lines_and_never_carriage_returns():
+def test_non_tty_prints_finished_phase_lines_and_never_carriage_returns():
     stream = FakeTTY(tty=False)
-    with ProgressDisplay(stream) as d:
+    now = [0.0]
+    with ProgressDisplay(stream, clock=lambda: now[0]) as d:
         assert not d.live and not d.running
         d.update(PhaseEvent(1, 5, "direct", "generating script"))
-        d.update(
-            PhaseEvent(1, 5, "direct", "generating script")
-        )  # repeat: printed once
+        d.update(PhaseEvent(1, 5, "direct", "generating script"))  # repeat: same phase
+        now[0] = 14.2
         d.update(PhaseEvent(1, 5, "direct", "generating tests"))
-        d.print("[1] generate (direct): all checks passed (1.0s)")
+        now[0] = 32.2
+        d.update(PhaseEvent(1, 5, "direct", "running checks"))
+        d.update(PhaseEvent(1, 5, "direct", "running checks (pytest)"))  # same phase
+        now[0] = 32.8
+        d.finish_iteration()
+        d.print("[1] generate (direct): all checks passed (32.8s)")
     out = stream.getvalue()
     assert "\r" not in out
     assert out == (
-        "[1/5] generating script (direct)...\n"
-        "[1/5] generating tests (direct)...\n"
-        "[1] generate (direct): all checks passed (1.0s)\n"
+        "  [1/5] generating script (direct): 14.2s\n"
+        "  [1/5] generating tests (direct): 18.0s\n"
+        "  [1/5] running checks (direct): 0.6s\n"
+        "[1] generate (direct): all checks passed (32.8s)\n"
     )
 
 
@@ -266,7 +272,9 @@ def test_cli_live_display_leaves_clean_scrollback(fake, tmp_path, monkeypatch):
     text = "\n".join(v for v in visible)
     assert "[1] generate (direct): failed: pytest" in text
     assert "[2] repair (direct): all checks passed" in text
-    assert "generating script" not in text  # spinner text was wiped before each result
+    # the spinner itself is wiped, but each finished phase stays as a permanent line
+    assert "generating script (direct): " in text
+    assert "generating script (direct)..." not in text
     assert not alive_progress_threads()
 
 
