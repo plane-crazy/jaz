@@ -207,6 +207,15 @@ Each container is started with `docker run --rm` and:
 - none of your environment variables: only `PYTHONDONTWRITEBYTECODE`, `PYTHONIOENCODING`,
   `PYTHONPATH`, `HOME=/tmp` and `TMPDIR=/tmp`.
 
+**One container per check run.** The smoke run and pytest of one `run_checks` call (one
+iteration) share a single container: it is started detached (`docker run --detach ... python -c
+"sleep"`), each check runs inside it with `docker exec` and keeps its own timeout and its own
+result, `/tmp` is emptied between the two so nothing the smoke run left there reaches pytest,
+and `docker rm -f` removes it when the checks are done. If a check times out, its process may
+still be running inside the container, so that container is thrown away and a fresh one is
+started for the next check. The container is also removed on a failure or Ctrl+C. If the
+syntax check fails, nothing executes the code and no container is started.
+
 Every container gets a unique `--name jaz-forge-<id>`; on a timeout (or Ctrl+C) forge runs
 `docker rm -f <name>`, so none is left running.
 

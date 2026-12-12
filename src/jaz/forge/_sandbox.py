@@ -26,13 +26,15 @@ daemon. On a Linux host with SELinux enforcing, the mount gets the ``z`` label o
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import sys
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import Self
 
 #: The image used when none is given; built on first use (see :func:`ensure_docker_sandbox`).
 DEFAULT_IMAGE = "jaz-forge-sandbox:py312"
@@ -183,26 +185,12 @@ def make_readable(workdir: Path) -> None:
         path.chmod(0o755 if path.is_dir() else 0o644)
 
 
-def docker_run_command(
-    argv: Sequence[str],
-    *,
-    workdir: Path,
-    image: str,
-    name: str,
-    selinux: bool | None = None,
-) -> list[str]:
-    """The full ``docker run ...`` command line that runs ``argv`` in the sandbox.
-
-    ``argv`` is what runs inside the container (e.g. ``["python", "script.py", "--help"]``),
-    with ``workdir`` (a host directory) mounted read-only as the working directory.
-    """
+def _base_args(workdir: Path, name: str, selinux: bool | None) -> list[str]:
+    """``docker run`` options shared by every sandbox container (all the hardening)."""
     mount = f"{Path(workdir).resolve()}:{WORKDIR}:ro"
     if selinux if selinux is not None else _selinux_enforcing():
         mount += ",z"
     return [
-        "docker",
-        "run",
-        "--rm",
         "--name",
         name,
         "--network=none",
@@ -230,9 +218,145 @@ def docker_run_command(
         mount,
         "-w",
         WORKDIR,
-        image,
-        *argv,
     ]
+
+
+def docker_run_command(
+    argv: Sequence[str],
+    *,
+    workdir: Path,
+    image: str,
+    name: str,
+    selinux: bool | None = None,
+) -> list[str]:
+    """The full ``docker run --rm ...`` command line that runs ``argv`` once in the sandbox.
+
+    ``argv`` is what runs inside the container (e.g. ``["python", "script.py", "--help"]``),
+    with ``workdir`` (a host directory) mounted read-only as the working directory.
+    """
+    return ["docker", "run", "--rm", *_base_args(workdir, name, selinux), image, *argv]
+
+
+#: What keeps a detached container alive between ``docker exec`` calls.
+IDLE_COMMAND = ["python", "-c", "import time; time.sleep(86400)"]
+
+_CLEAR_TMP_CODE = """
+import os, shutil
+for n in os.listdir("/tmp"):
+    p = os.path.join("/tmp", n)
+    if os.path.isdir(p) and not os.path.islink(p):
+        shutil.rmtree(p, ignore_errors=True)
+    else:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+"""
+
+#: Clears everything in the container's ``/tmp`` (run as the container's own user).
+CLEAR_TMP_COMMAND = ["python", "-c", _CLEAR_TMP_CODE]
+
+
+class ContainerStartError(SandboxError):
+    """The sandbox container could not be started."""
+
+
+class SandboxContainer:
+    """One hardened container, shared by the smoke run and pytest of one ``run_checks`` call.
+
+    It is started detached and kept alive by an idle process; each check runs inside it with
+    ``docker exec``, so both share one container start instead of one each. ``docker rm -f``
+    removes it when the ``with`` block ends, whatever happened inside (a failure, a timeout,
+    ``KeyboardInterrupt``).
+
+    A check that times out may leave its process running inside the container, so the
+    container is thrown away and a fresh one started before the next check
+    (:meth:`discard`); :meth:`reset_tmp` empties ``/tmp`` between checks so nothing the smoke
+    run left there reaches pytest.
+    """
+
+    def __init__(
+        self,
+        workdir: Path,
+        image: str,
+        *,
+        selinux: bool | None = None,
+    ) -> None:
+        self.workdir = Path(workdir)
+        self.image = image
+        self.selinux = selinux
+        self.name = ""
+        self.alive = False
+        self.started = 0  # how many containers were started (1, plus one per discard)
+
+    def start_command(self) -> list[str]:
+        return [
+            "docker",
+            "run",
+            "--detach",
+            *_base_args(self.workdir, self.name, self.selinux),
+            self.image,
+            *IDLE_COMMAND,
+        ]
+
+    def exec_command(self, argv: Sequence[str]) -> list[str]:
+        """``docker exec`` of ``argv`` inside this container."""
+        return ["docker", "exec", "-w", WORKDIR, self.name, *argv]
+
+    def _start(self) -> None:
+        self.name = container_name()
+        self.started += 1
+        try:
+            done = _docker(*self.start_command()[1:], timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            remove_container(self.name)
+            raise ContainerStartError(
+                f"could not start the sandbox container: {type(exc).__name__}. Check Docker, "
+                "or pass --nosandbox."
+            ) from exc
+        if done.returncode != 0:
+            remove_container(self.name)
+            raise ContainerStartError(
+                f"could not start the sandbox container: "
+                f"{_first_line(done.stderr or done.stdout)}. Check Docker, or pass --nosandbox."
+            )
+        self.alive = True
+
+    def __enter__(self) -> Self:
+        self._start()
+        return self
+
+    def close(self) -> None:
+        if self.alive:
+            remove_container(self.name)
+        self.alive = False
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def discard(self) -> None:
+        """Remove this container (a timed-out check may have left processes in it)."""
+        self.close()
+
+    def ensure_running(self) -> None:
+        if not self.alive:
+            self._start()
+
+    def reset_tmp(self) -> bool:
+        """Empty ``/tmp`` in the container; False if that failed."""
+        if not self.alive:
+            return True  # a fresh container gets a fresh /tmp
+        try:
+            done = _docker(*self.exec_command(CLEAR_TMP_COMMAND)[1:], timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return done.returncode == 0
+
+
+@contextlib.contextmanager
+def sandbox_container(workdir: Path, image: str) -> Iterator[SandboxContainer]:
+    with SandboxContainer(workdir, image) as box:
+        yield box
 
 
 def advice(returncode: int | None) -> str:

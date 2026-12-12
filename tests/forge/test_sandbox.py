@@ -6,6 +6,7 @@ fake executable on ``PATH`` that logs its arguments.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import os
 import stat
@@ -170,8 +171,8 @@ def test_only_smoke_and_pytest_run_in_the_container(spied_runs):
     report = run_checks(FIXED, TESTS, sandbox="docker", typecheck=True)
     assert report.passed
     by_name = {name: cmd for name, cmd in spied_runs}
-    assert by_name["smoke"][:2] == ["docker", "run"]
-    assert by_name["pytest"][:2] == ["docker", "run"]
+    assert by_name["smoke"][:2] == ["docker", "exec"]
+    assert by_name["pytest"][:2] == ["docker", "exec"]
     # the static checks only read the source and stay on the host
     for static in ("ruff", "mypy"):
         if static in by_name:
@@ -182,19 +183,16 @@ def test_only_smoke_and_pytest_run_in_the_container(spied_runs):
 def test_sandboxed_pytest_uses_a_container_tmp_basetemp_and_readonly_root(spied_runs):
     run_checks(FIXED, TESTS, sandbox="docker", sandbox_image="img:2")
     cmd = dict(spied_runs)["pytest"]
-    assert "img:2" in cmd
-    inner = cmd[cmd.index("img:2") + 1 :]
+    inner = cmd[cmd.index("-w", 3) + 2 :] if cmd[3] == "-w" else cmd[3:]
+    inner = cmd[5:]  # docker exec -w /work <name> ...
     assert inner[:3] == ["python", "-m", "pytest"]
     assert "--basetemp=/tmp/pytest-tmp" in inner
     assert inner[inner.index("--rootdir") + 1] == "/work"
     assert "no:cacheprovider" in inner
     assert inner[-1] == "test_script.py"
     smoke = dict(spied_runs)["smoke"]
-    assert smoke[smoke.index("img:2") + 1 :] == ["python", "script.py"]
-    assert (
-        cmd.count("--name") == 1
-        and smoke[smoke.index("--name") + 1] != cmd[cmd.index("--name") + 1]
-    )
+    assert smoke[5:] == ["python", "script.py"]
+    assert smoke[4] == cmd[4]  # the same container
 
 
 def test_unsandboxed_run_does_not_touch_docker(monkeypatch):
@@ -230,11 +228,12 @@ def fake_docker_on_path(
     exe.parent.mkdir()
     exe.write_text(
         "#!/bin/sh\n"
-        f'echo "$@" >> "{log}"\n'
+        f'echo "$@" | tr "\\n" " " >> "{log}"; echo >> "{log}"\n'
         'case "$1" in\n'
         f"  info) exit {info_rc};;\n"
         f"  image) exit {inspect_rc};;\n"
-        f"  run) {run_body};;\n"
+        '  run) case "$*" in *--detach*) echo cid; exit 0;; esac ;;\n'
+        f'  exec) case "$*" in *listdir*) exit 0;; esac; {run_body};;\n'
         "esac\n"
         "exit 0\n"
     )
@@ -262,7 +261,11 @@ def test_a_finished_container_is_not_force_removed(tmp_path, monkeypatch):
     log = fake_docker_on_path(tmp_path, monkeypatch, run_body="echo ok; exit 0")
     report = run_checks(FIXED, TESTS, sandbox="docker", timeout=20, lint=False)
     assert all(c.passed for c in report.checks if c.name in ("smoke", "pytest"))
-    assert "rm -f" not in log.read_text()  # --rm already cleaned up
+    lines = log.read_text().splitlines()
+    assert len([ln for ln in lines if ln.startswith("run ")]) == 1  # one container
+    assert (
+        len([ln for ln in lines if ln.startswith("rm -f ")]) == 1
+    )  # removed once, at the end
 
 
 def test_run_calls_cleanup_on_timeout_and_on_interrupt(tmp_path):
@@ -544,3 +547,215 @@ def test_the_shipped_cli_default_is_docker():
     # The autouse fixture patches the attribute; the source default is what ships.
     source = Path(importlib.import_module("jaz.forge._cli").__file__).read_text()  # type: ignore[arg-type]
     assert 'DEFAULT_SANDBOX = "docker"' in source
+
+
+# --- one container per run_checks call ---------------------------------------------------
+
+
+def _log_lines(log: Path, prefix: str) -> list[str]:
+    return [ln for ln in log.read_text().splitlines() if ln.startswith(prefix)]
+
+
+def _names_started(log: Path) -> list[str]:
+    return [ln.split("--name ")[1].split()[0] for ln in _log_lines(log, "run ")]
+
+
+def _names_removed(log: Path) -> list[str]:
+    return [ln.split()[-1] for ln in _log_lines(log, "rm -f ")]
+
+
+HARDENING = (
+    "--network=none",
+    "--read-only",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--pids-limit=256",
+    "--memory=1g",
+    "--cpus=2",
+)
+
+
+def test_detached_container_keeps_every_hardening_flag(tmp_path):
+    box = _sandbox.SandboxContainer(tmp_path, "img:1", selinux=False)
+    box.name = "jaz-forge-abc"
+    cmd = box.start_command()
+    assert cmd[:3] == ["docker", "run", "--detach"]
+    for flag in HARDENING:
+        assert flag in cmd
+    assert cmd[cmd.index("--tmpfs") + 1] == "/tmp:rw,nosuid,size=256m"
+    assert cmd[cmd.index("--user") + 1] == "65534:65534"
+    assert cmd[cmd.index("-v") + 1] == f"{tmp_path.resolve()}:/work:ro"
+    assert cmd[cmd.index("-w") + 1] == "/work"
+    envs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-e"]
+    assert {
+        "PYTHONDONTWRITEBYTECODE=1",
+        "HOME=/tmp",
+        "TMPDIR=/tmp",
+        "PYTHONPATH=/work",
+    } <= set(envs)
+    assert cmd[-4:-1] == ["img:1", "python", "-c"]
+    z = _sandbox.SandboxContainer(tmp_path, "img:1", selinux=True)
+    assert z.start_command()[z.start_command().index("-v") + 1].endswith(":/work:ro,z")
+
+
+def test_exec_command_targets_the_container(tmp_path):
+    box = _sandbox.SandboxContainer(tmp_path, "img", selinux=False)
+    box.name = "jaz-forge-xyz"
+    assert box.exec_command(["python", "script.py"]) == [
+        "docker",
+        "exec",
+        "-w",
+        "/work",
+        "jaz-forge-xyz",
+        "python",
+        "script.py",
+    ]
+
+
+@posix_only
+def test_smoke_and_pytest_share_one_container(tmp_path, monkeypatch):
+    log = fake_docker_on_path(tmp_path, monkeypatch, run_body="echo ok; exit 0")
+    report = run_checks(FIXED, TESTS, sandbox="docker", timeout=20, lint=False)
+    assert all(c.passed for c in report.checks if c.name in ("smoke", "pytest"))
+    started = _names_started(log)
+    assert len(started) == 1 and "--detach" in _log_lines(log, "run ")[0]
+    execs = _log_lines(log, "exec ")
+    checks = [ln for ln in execs if "listdir" not in ln]
+    assert len(checks) == 2
+    assert all(started[0] in ln for ln in checks)  # both inside the one container
+    assert "script.py" in checks[0] and "pytest" in checks[1]
+    assert _names_removed(log) == started  # removed exactly once
+
+
+@posix_only
+def test_tmp_is_cleared_between_smoke_and_pytest(tmp_path, monkeypatch):
+    log = fake_docker_on_path(tmp_path, monkeypatch, run_body="echo ok; exit 0")
+    run_checks(FIXED, TESTS, sandbox="docker", timeout=20, lint=False)
+    execs = _log_lines(log, "exec ")
+    kinds = [
+        "clear" if "listdir" in ln else ("pytest" if "pytest" in ln else "smoke")
+        for ln in execs
+    ]
+    assert kinds == ["smoke", "clear", "pytest"]
+    assert "listdir('/tmp')" in execs[1] or 'listdir("/tmp")' in execs[1]
+
+
+@posix_only
+def test_container_is_removed_when_a_check_fails(tmp_path, monkeypatch):
+    log = fake_docker_on_path(tmp_path, monkeypatch, run_body="echo boom >&2; exit 1")
+    report = run_checks(FIXED, TESTS, sandbox="docker", timeout=20, lint=False)
+    assert not report.passed
+    assert _names_removed(log) == _names_started(log) and len(_names_started(log)) == 1
+
+
+@posix_only
+def test_smoke_timeout_replaces_the_container_before_pytest(tmp_path, monkeypatch):
+    # smoke hangs; pytest (and the /tmp clearing) finish at once.
+    log = fake_docker_on_path(
+        tmp_path,
+        monkeypatch,
+        run_body='case "$*" in *pytest*) echo ok; exit 0;; *) sleep 30;; esac',
+    )
+    report = run_checks(FIXED, TESTS, sandbox="docker", timeout=1, lint=False)
+    by = {c.name: c for c in report.checks}
+    assert by["smoke"].timed_out and not by["smoke"].passed
+    assert by["pytest"].passed and not by["pytest"].timed_out
+    started = _names_started(log)
+    assert (
+        len(started) == 2 and started[0] != started[1]
+    )  # hung one thrown away, fresh one
+    assert sorted(_names_removed(log)) == sorted(started)  # neither is left behind
+    pytest_exec = next(ln for ln in _log_lines(log, "exec ") if "pytest" in ln)
+    assert started[1] in pytest_exec and started[0] not in pytest_exec
+
+
+@posix_only
+def test_pytest_timeout_removes_the_container(tmp_path, monkeypatch):
+    log = fake_docker_on_path(
+        tmp_path,
+        monkeypatch,
+        run_body='case "$*" in *pytest*) sleep 30;; *) echo ok; exit 0;; esac',
+    )
+    report = run_checks(FIXED, TESTS, sandbox="docker", timeout=1, lint=False)
+    by = {c.name: c for c in report.checks}
+    assert by["smoke"].passed and by["pytest"].timed_out
+    assert sorted(_names_removed(log)) == sorted(_names_started(log))
+    assert len(_names_started(log)) == 1
+
+
+@posix_only
+def test_keyboard_interrupt_still_removes_the_container(tmp_path, monkeypatch):
+    log = fake_docker_on_path(tmp_path, monkeypatch, run_body="echo ok; exit 0")
+    real = _runner._run
+
+    def interrupting(cmd, *, name, **kw):
+        if name == "pytest":
+            raise KeyboardInterrupt
+        return real(cmd, name=name, **kw)
+
+    monkeypatch.setattr(_runner, "_run", interrupting)
+    with pytest.raises(KeyboardInterrupt):
+        run_checks(FIXED, TESTS, sandbox="docker", timeout=20, lint=False)
+    assert _names_removed(log) == _names_started(log) and len(_names_started(log)) == 1
+
+
+@posix_only
+def test_keyboard_interrupt_during_a_check_removes_the_container(tmp_path, monkeypatch):
+    log = fake_docker_on_path(
+        tmp_path, monkeypatch, run_body="kill -INT $PPID; sleep 5"
+    )
+    with contextlib.suppress(KeyboardInterrupt):
+        run_checks(FIXED, TESTS, sandbox="docker", timeout=20, lint=False)
+    assert sorted(set(_names_removed(log))) == sorted(set(_names_started(log)))
+    assert _names_started(log)
+
+
+@posix_only
+def test_smoke_only_run_uses_one_container(tmp_path, monkeypatch):
+    # No tests at all: pytest still runs (and reports "no tests"), in the same container.
+    log = fake_docker_on_path(tmp_path, monkeypatch, run_body="echo ok; exit 0")
+    run_checks(FIXED, "", sandbox="docker", timeout=20, lint=False)
+    assert len(_names_started(log)) == 1
+    assert _names_removed(log) == _names_started(log)
+
+
+@posix_only
+def test_no_container_when_nothing_executes_code_is_not_needed(tmp_path, monkeypatch):
+    # A syntax error skips smoke and pytest, so no container is started at all.
+    log = fake_docker_on_path(tmp_path, monkeypatch, run_body="echo ok; exit 0")
+    run_checks("def (:\n", TESTS, sandbox="docker", timeout=20, lint=False)
+    assert _names_started(log) == []
+
+
+@posix_only
+def test_container_start_failure_is_a_clear_error(tmp_path, monkeypatch):
+    log = fake_docker_on_path(tmp_path, monkeypatch, run_body="echo ok; exit 0")
+    exe = tmp_path / "bin" / "docker"
+    exe.write_text(
+        exe.read_text().replace("echo cid; exit 0", "echo 'no space' >&2; exit 125")
+    )
+    with pytest.raises(_sandbox.ContainerStartError, match=r"no space.*--nosandbox"):
+        run_checks(FIXED, TESTS, sandbox="docker", timeout=20, lint=False)
+    assert len(_names_removed(log)) == 1  # the half-started container is cleaned up
+
+
+def test_separate_results_keep_their_own_outcome_output_and_timing(monkeypatch, docker):
+    outputs = {"smoke": (0, "smoke said hi"), "pytest": (1, "1 failed")}
+
+    def fake_run(cmd, *, name, **kwargs):
+        code, text = outputs.get(name, (0, ""))
+        return CheckResult(
+            name=name,
+            passed=code == 0,
+            returncode=code,
+            output=text,
+            duration_s=0.5 if name == "smoke" else 1.5,
+        )
+
+    monkeypatch.setattr(_runner, "_run", fake_run)
+    report = run_checks(FIXED, TESTS, sandbox="docker", lint=False)
+    by = {c.name: c for c in report.checks}
+    assert by["smoke"].passed and by["smoke"].output.startswith("smoke said hi")
+    assert not by["pytest"].passed and by["pytest"].output == "1 failed"
+    assert by["smoke"].duration_s == 0.5 and by["pytest"].duration_s == 1.5
+    assert [c.name for c in report.checks].count("smoke") == 1

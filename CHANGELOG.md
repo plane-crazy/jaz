@@ -45,6 +45,10 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   tests pass on Windows and Linux.
 - forge prompts: test-writing rules ask for negative, boundary and filter-exclusion
   fixtures that genuinely exercise the branch under test rather than passing trivially.
+- Docker sandbox: the smoke run and pytest of one iteration now share **one** ephemeral
+  container (started detached, run with `docker exec`, removed with `docker rm -f` afterwards,
+  including on failure, timeout or Ctrl+C) instead of one container each. `/tmp` is cleared
+  between the two, and a timed-out check gets the container replaced before the next one.
 - **Security check for generated scripts, on by default.** `run_checks` gains a `security`
   check: ruff's bandit rules on the script only (`--select S --ignore S110,S112,S404,S603`), so
   `shell=True`, `os.system`, `eval`/`exec`/`pickle`, hardcoded secrets, weak hashes, unsafe

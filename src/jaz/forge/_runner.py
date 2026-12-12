@@ -20,6 +20,7 @@ things it can reach. Run model-written code you have not read inside a container
 from __future__ import annotations
 
 import ast
+import contextlib
 import os
 import re
 import shutil
@@ -490,192 +491,203 @@ def run_checks(
         if sandbox == "docker":
             _sandbox.make_readable(wd)
 
-        def launch(argv: list[str]) -> tuple[list[str], Callable[[], None] | None]:
-            """The command for a step that executes generated code, and its cleanup hook."""
-            if sandbox != "docker":
-                return [python, *argv], None
-            cname = _sandbox.container_name()
-            assert sandbox_image is not None
-            cmd = _sandbox.docker_run_command(
-                ["python", *argv], workdir=wd, image=sandbox_image, name=cname
-            )
-            return cmd, lambda: _sandbox.remove_container(cname)
+        with contextlib.ExitStack() as boxes:
+            box: _sandbox.SandboxContainer | None = None
+            if sandbox == "docker":
+                assert sandbox_image is not None
+                # ONE container for this call: smoke and pytest both run inside it.
+                box = boxes.enter_context(_sandbox.SandboxContainer(wd, sandbox_image))
 
-        if run_script:
-            announce("smoke")
-        if run_script:
-            args = smoke_args_for(script, constraints)
-            cmd, cleanup = launch([script_name, *args])
-            smoke = _run(
+            def launch(
+                argv: list[str],
+            ) -> tuple[list[str], Callable[[], None] | None]:
+                """The command for a step that executes generated code, and its timeout hook."""
+                if box is None:
+                    return [python, *argv], None
+                box.ensure_running()
+                return box.exec_command(["python", *argv]), box.discard
+
+            if run_script:
+                announce("smoke")
+            if run_script:
+                args = smoke_args_for(script, constraints)
+                cmd, cleanup = launch([script_name, *args])
+                smoke = _run(
+                    cmd,
+                    cwd=wd,
+                    timeout=timeout,
+                    env=run_env,
+                    name="smoke",
+                    describe=" ".join(["python", script_name, *args]),
+                    cleanup=cleanup,
+                )
+                if sandbox == "docker":
+                    smoke.output += _sandbox.advice(smoke.returncode)
+                smoke.output += _smoke_advice(constraints, args, smoke)
+                report.checks.append(smoke)
+            else:
+                report.checks.append(
+                    CheckResult(name="smoke", passed=True, skipped=True)
+                )
+
+            if box is not None and run_script and not box.reset_tmp():
+                # Could not empty /tmp: start over with a fresh container instead.
+                box.discard()
+
+            announce("pytest")
+            in_box = sandbox == "docker"
+            cmd, cleanup = launch(
+                [
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "--no-header",
+                    # Short tracebacks: the default ones can run to 20k+ characters, which
+                    # overflows a small model's context before it reaches the failure.
+                    "--tb=short",
+                    "-p",
+                    "no:cacheprovider",
+                    "-o",
+                    "addopts=",
+                    "--rootdir",
+                    _sandbox.WORKDIR if in_box else str(wd),
+                    # The workspace is read-only in the sandbox: `tmp_path` lives in /tmp.
+                    *([f"--basetemp={_sandbox.PYTEST_BASETEMP}"] if in_box else []),
+                    *test_files,
+                ]
+            )
+            pytest_result = _run(
                 cmd,
                 cwd=wd,
                 timeout=timeout,
                 env=run_env,
-                name="smoke",
-                describe=" ".join(["python", script_name, *args]),
+                name="pytest",
                 cleanup=cleanup,
             )
-            if sandbox == "docker":
-                smoke.output += _sandbox.advice(smoke.returncode)
-            smoke.output += _smoke_advice(constraints, args, smoke)
-            report.checks.append(smoke)
-        else:
-            report.checks.append(CheckResult(name="smoke", passed=True, skipped=True))
+            if in_box:
+                pytest_result.output += _sandbox.advice(pytest_result.returncode)
+            if pytest_result.returncode == 5:
+                pytest_result.output += (
+                    "\nNo tests were collected: the test file has no `test_*` functions (or "
+                    "their names do not start with `test_`). Write `def test_...()` functions."
+                )
+            report.checks.append(pytest_result)
 
-        announce("pytest")
-        in_box = sandbox == "docker"
-        cmd, cleanup = launch(
-            [
-                "-m",
-                "pytest",
-                "-q",
-                "--no-header",
-                # Short tracebacks: the default ones can run to 20k+ characters, which
-                # overflows a small model's context before it reaches the failure.
-                "--tb=short",
-                "-p",
-                "no:cacheprovider",
-                "-o",
-                "addopts=",
-                "--rootdir",
-                _sandbox.WORKDIR if in_box else str(wd),
-                # The workspace is read-only in the sandbox: `tmp_path` lives in /tmp.
-                *([f"--basetemp={_sandbox.PYTEST_BASETEMP}"] if in_box else []),
-                *test_files,
-            ]
-        )
-        pytest_result = _run(
-            cmd,
-            cwd=wd,
-            timeout=timeout,
-            env=run_env,
-            name="pytest",
-            cleanup=cleanup,
-        )
-        if in_box:
-            pytest_result.output += _sandbox.advice(pytest_result.returncode)
-        if pytest_result.returncode == 5:
-            pytest_result.output += (
-                "\nNo tests were collected: the test file has no `test_*` functions (or "
-                "their names do not start with `test_`). Write `def test_...()` functions."
-            )
-        report.checks.append(pytest_result)
-
-        files = [script_name, *test_files]
-        ruff = _tool_command("ruff", python) if lint else None
-        if ruff:
-            announce("ruff")
-        if ruff:
-            base = [*ruff, "check", "--isolated", "--no-cache"]
-            full = _run(
-                [*base, "--output-format", "concise", *files],
-                cwd=wd,
-                timeout=timeout,
-                env=run_env,
-                name="ruff",
-            )
-            if not strict_lint and full.returncode in (0, 1):
-                # Advisory: the findings stay in the report, but only real errors fail it.
-                errors = _run(
-                    [
-                        *base,
-                        "--select",
-                        _LINT_ERRORS,
-                        "--output-format",
-                        "concise",
-                        *files,
-                    ],
+            files = [script_name, *test_files]
+            ruff = _tool_command("ruff", python) if lint else None
+            if ruff:
+                announce("ruff")
+            if ruff:
+                base = [*ruff, "check", "--isolated", "--no-cache"]
+                full = _run(
+                    [*base, "--output-format", "concise", *files],
                     cwd=wd,
                     timeout=timeout,
                     env=run_env,
                     name="ruff",
                 )
-                findings = full.output.strip()
-                if errors.returncode == 1:
-                    full.output = (
-                        f"errors (these fail the run):\n{errors.output.strip()}\n\n"
-                        f"all findings:\n{findings}"
+                if not strict_lint and full.returncode in (0, 1):
+                    # Advisory: the findings stay in the report, but only real errors fail it.
+                    errors = _run(
+                        [
+                            *base,
+                            "--select",
+                            _LINT_ERRORS,
+                            "--output-format",
+                            "concise",
+                            *files,
+                        ],
+                        cwd=wd,
+                        timeout=timeout,
+                        env=run_env,
+                        name="ruff",
                     )
-                else:
-                    full.passed = True
-                    full.advisory = full.returncode == 1
-                    full.output = (
-                        "advisory style findings (they do not fail the run; fix them if easy):\n"
-                        + findings
-                        if full.advisory
-                        else ""
-                    )
-            report.checks.append(full)
-        else:
-            why = "disabled" if not lint else "ruff is not installed"
-            report.checks.append(
-                CheckResult(name="ruff", passed=True, skipped=True, output=why)
-            )
-
-        # Security: ruff's bandit rules on the script only. Tests are excluded: `assert`
-        # and fixture strings trip several rules. Reads the source, runs on the host.
-        sec = _tool_command("ruff", python) if security_check else None
-        if sec:
-            announce("security")
-            found = _run(
-                [
-                    *sec,
-                    "check",
-                    "--isolated",
-                    "--no-cache",
-                    "--select",
-                    "S",
-                    "--ignore",
-                    _SECURITY_IGNORE,
-                    "--output-format",
-                    "concise",
-                    script_name,
-                ],
-                cwd=wd,
-                timeout=timeout,
-                env=run_env,
-                name="security",
-            )
-            if (
-                not found.passed
-                and found.returncode not in (1, None)
-                and not found.timed_out
-            ):
-                found.output += (
-                    "\n[security: ruff itself failed; the script was not checked]"
+                    findings = full.output.strip()
+                    if errors.returncode == 1:
+                        full.output = (
+                            f"errors (these fail the run):\n{errors.output.strip()}\n\n"
+                            f"all findings:\n{findings}"
+                        )
+                    else:
+                        full.passed = True
+                        full.advisory = full.returncode == 1
+                        full.output = (
+                            "advisory style findings (they do not fail the run; fix them if easy):\n"
+                            + findings
+                            if full.advisory
+                            else ""
+                        )
+                report.checks.append(full)
+            else:
+                why = "disabled" if not lint else "ruff is not installed"
+                report.checks.append(
+                    CheckResult(name="ruff", passed=True, skipped=True, output=why)
                 )
-            elif not found.passed:
-                found.output = found.output.rstrip() + _SECURITY_ADVICE
-            report.checks.append(found)
-        else:
-            why = "disabled" if not security_check else "ruff is not installed"
-            report.checks.append(
-                CheckResult(name="security", passed=True, skipped=True, output=why)
-            )
 
-        mypy = _tool_command("mypy", python) if typecheck else None
-        if mypy:
-            announce("mypy")
-        if mypy:
-            report.checks.append(
-                _run(
+            # Security: ruff's bandit rules on the script only. Tests are excluded: `assert`
+            # and fixture strings trip several rules. Reads the source, runs on the host.
+            sec = _tool_command("ruff", python) if security_check else None
+            if sec:
+                announce("security")
+                found = _run(
                     [
-                        *mypy,
-                        "--ignore-missing-imports",
-                        "--no-error-summary",
-                        "--cache-dir",
-                        os.devnull,
+                        *sec,
+                        "check",
+                        "--isolated",
+                        "--no-cache",
+                        "--select",
+                        "S",
+                        "--ignore",
+                        _SECURITY_IGNORE,
+                        "--output-format",
+                        "concise",
                         script_name,
                     ],
                     cwd=wd,
                     timeout=timeout,
                     env=run_env,
-                    name="mypy",
+                    name="security",
                 )
-            )
-        else:
-            why = "disabled" if not typecheck else "mypy is not installed"
-            report.checks.append(
-                CheckResult(name="mypy", passed=True, skipped=True, output=why)
-            )
-    return report
+                if (
+                    not found.passed
+                    and found.returncode not in (1, None)
+                    and not found.timed_out
+                ):
+                    found.output += (
+                        "\n[security: ruff itself failed; the script was not checked]"
+                    )
+                elif not found.passed:
+                    found.output = found.output.rstrip() + _SECURITY_ADVICE
+                report.checks.append(found)
+            else:
+                why = "disabled" if not security_check else "ruff is not installed"
+                report.checks.append(
+                    CheckResult(name="security", passed=True, skipped=True, output=why)
+                )
+
+            mypy = _tool_command("mypy", python) if typecheck else None
+            if mypy:
+                announce("mypy")
+            if mypy:
+                report.checks.append(
+                    _run(
+                        [
+                            *mypy,
+                            "--ignore-missing-imports",
+                            "--no-error-summary",
+                            "--cache-dir",
+                            os.devnull,
+                            script_name,
+                        ],
+                        cwd=wd,
+                        timeout=timeout,
+                        env=run_env,
+                        name="mypy",
+                    )
+                )
+            else:
+                why = "disabled" if not typecheck else "mypy is not installed"
+                report.checks.append(
+                    CheckResult(name="mypy", passed=True, skipped=True, output=why)
+                )
+        return report
