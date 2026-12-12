@@ -530,6 +530,11 @@ jaz-forge generate "..." -o tool.py --model openai/llama-3.1-8b-instruct \
     --api-base http://HOST:1234/v1 --mode direct --max-calls 30
 ```
 
+For a larger script, put one spec file per stage in a folder (`00-core.md`, `01-next.md`, ...):
+`jaz-forge pipeline specs/ -o tool.py` runs `00-*` with `generate`, then each later file with `improve`
+(on the latest passing script, with every earlier stage's tests locked), checkpointing each passing
+stage; `--resume` and `--from-stage 02` continue from a checkpoint after a failure or an edit.
+
 `jaz-forge` runs the generated code's smoke run and tests in a network-less Docker container by
 default; `--nosandbox` runs them in a local subprocess instead (process isolation, not a
 security sandbox). By default the generated script is also checked for insecure patterns with ruff's bandit rules (the `security` check; `--no-security-check` turns it off). Full guide: [docs/forge.md](docs/forge.md).

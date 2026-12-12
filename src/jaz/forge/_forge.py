@@ -29,7 +29,7 @@ import logging
 import re
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -829,14 +829,23 @@ def generate(
     return _finish(run, history, "max_iterations")
 
 
+def _locked_text(files: Mapping[str, str]) -> str:
+    """What the model is shown as ``locked_tests``: the source itself for one file, else every
+    file under a ``# ===== name =====`` header."""
+    if len(files) == 1:
+        return next(iter(files.values()))
+    return "\n\n".join(f"# ===== {name} =====\n{src}" for name, src in files.items())
+
+
 def improve(
     script: str,
-    tests: str | None = None,
+    tests: str | Mapping[str, str] | None = None,
     *,
     goal: str = "Refactor for clarity, robustness and maintainability without changing behavior.",
     constraints: Constraints | None = None,
     script_name: str = "script.py",
     tests_name: str | None = None,
+    extra_tests_name: str | None = None,
     llm: BaseLLM | None = None,
     mode: Mode = "auto",
     max_iterations: int = 10,
@@ -860,8 +869,11 @@ def improve(
 
     ``tests`` (your existing pytest module, saved as ``tests_name``, default
     ``test_<stem>.py``) is **locked**: every candidate is run against it unchanged, and the
-    model cannot edit it. New tests the model writes for what ``goal`` adds go in a separate
-    module, ``test_<stem>_extra.py``. Without ``tests``, the run first writes
+    model cannot edit it. ``tests`` may also be a mapping ``{file name: source}`` to lock
+    several test files at once (``tests_name`` is then unused); every file is run, and the
+    model is shown all of them. New tests the model writes for what ``goal`` adds go in a
+    separate module, ``test_<stem>_extra.py`` (or ``extra_tests_name``, which must not be one
+    of the locked file names). Without ``tests``, the run first writes
     characterization tests that pin the script's current behavior ("baseline" iterations,
     repaired until they pass against the original), then locks those.
 
@@ -893,12 +905,23 @@ def improve(
         security_check=security_check,
     )
     locked_name = tests_name or f"test_{module}.py"
-    extra_name = f"test_{module}_extra.py"
+    extra_name = extra_tests_name or f"test_{module}_extra.py"
+    locked_files: dict[str, str] | None
+    if isinstance(tests, Mapping):
+        locked_files = dict(tests) or None
+    else:
+        locked_files = None if tests is None else {locked_name: tests}
+    if locked_files is not None and extra_name in locked_files:
+        raise ValueError(
+            f"the new-tests file {extra_name!r} would collide with a locked test file; "
+            "pass a different extra_tests_name"
+        )
+    locked_text = _locked_text(locked_files) if locked_files is not None else ""
     history: list[Iteration] = []
     generated_locked: dict[str, str] = {}
 
     with run.ambient():
-        if tests is None:
+        if locked_files is None:
             # Baseline: the original script is fixed; only the tests may change. While
             # building them, they are the candidate's own tests (nothing is locked yet).
             run.tests_name = locked_name
@@ -946,20 +969,22 @@ def improve(
                     return _finish(run, history, stop, history[-1].error)
                 if it is not None and it.passed:
                     assert it.candidate is not None
-                    tests = it.candidate.tests
-                    generated_locked = {locked_name: tests}
+                    locked_files = {locked_name: it.candidate.tests}
+                    locked_text = it.candidate.tests
+                    generated_locked = dict(locked_files)
                     break
 
+        assert locked_files is not None
         run.tests_name = extra_name
-        run.locked = {locked_name: tests}
+        run.locked = dict(locked_files)
         improve_start = len(history)
 
         def first() -> Candidate:
             new = run.write(
-                "improve_script", goal=goal, script=script, locked_tests=tests
+                "improve_script", goal=goal, script=script, locked_tests=locked_text
             )
             extra = run.write(
-                "improve_tests", goal=goal, script=new, locked_tests=tests
+                "improve_tests", goal=goal, script=new, locked_tests=locked_text
             )
             return Candidate(script=new, tests=extra)
 
@@ -976,7 +1001,7 @@ def improve(
                             "improve_tests",
                             goal=goal,
                             script=c.script,
-                            locked_tests=tests,
+                            locked_tests=locked_text,
                             extra_tests=c.tests or None,
                             report=report,
                             note=_repeat_note(history),
@@ -989,7 +1014,7 @@ def improve(
                     "improve_script",
                     goal=goal,
                     script=c.script,
-                    locked_tests=tests,
+                    locked_tests=locked_text,
                     extra_tests=extra or None,
                     report=report,
                     note=_regression_note(history, prev),

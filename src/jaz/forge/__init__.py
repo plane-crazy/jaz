@@ -23,6 +23,10 @@ back to the model until everything passes or a limit is reached::
 ``improve(script, tests, goal=...)`` refactors or extends an existing script while its tests
 stay green, and ``run_checks(script, tests)`` is the harness alone, with no LLM.
 
+``pipeline(spec_dir, output)`` builds a script in stages from a folder of spec files
+(``generate`` for the first, ``improve`` for each next one), keeping every stage's tests locked
+for the stages after it and checkpointing each passing stage so a run can be resumed.
+
 There is also a command line, ``jaz-forge`` (or ``python -m jaz.forge``).
 
 .. warning::
@@ -36,6 +40,13 @@ There is also a command line, ``jaz-forge`` (or ``python -m jaz.forge``).
 """
 
 from ._forge import DEFAULT_MAX_CALLS, generate, improve, write_script, write_tests
+from ._pipeline import (
+    PipelineResult,
+    StageEvent,
+    StageResult,
+    discover_stages,
+    pipeline,
+)
 from ._runner import run_checks, scrubbed_env
 from ._sandbox import SandboxError, ensure_docker_sandbox
 from ._types import (
@@ -56,11 +67,16 @@ __all__ = [
     "ForgeResult",
     "Iteration",
     "PhaseEvent",
+    "PipelineResult",
     "RunReport",
     "SandboxError",
+    "StageEvent",
+    "StageResult",
+    "discover_stages",
     "ensure_docker_sandbox",
     "generate",
     "improve",
+    "pipeline",
     "run_checks",
     "scrubbed_env",
     "write_script",

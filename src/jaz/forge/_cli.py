@@ -3,6 +3,7 @@
     jaz-forge generate "spec text" -o script.py [--tests-out test_script.py]
     jaz-forge improve script.py [--tests test_script.py] [--goal "..." | --goal-file goal.md]
     jaz-forge check script.py --tests test_script.py
+    jaz-forge pipeline specs/ -o script.py [--resume | --from-stage 02-name]
 
 The model comes from ``--model`` or ``$JAZ_FORGE_MODEL``: a LiteLLM route such as
 ``openai/gpt-5-mini`` or ``anthropic/claude-sonnet-4-5`` (its provider key read from the
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ._forge import DEFAULT_MAX_AGENT_TURNS, generate, improve
+from ._pipeline import PipelineResult, StageEvent, pipeline
 from ._progress import ProgressDisplay
 from ._runner import run_checks
 from ._sandbox import DEFAULT_IMAGE, SandboxError, ensure_docker_sandbox
@@ -476,6 +478,107 @@ def _cmd_check(args: argparse.Namespace, llm: BaseLLM | None) -> int:
     return 0 if report.passed else 1
 
 
+def _stage_printer(args: argparse.Namespace, display: ProgressDisplay | None):
+    def say(text: str) -> None:
+        if display is not None:
+            display.finish_iteration()
+            display.print(text)
+        else:
+            print(text, file=sys.stderr)
+
+    def show(ev: StageEvent) -> None:
+        if args.quiet:
+            return
+        label = f"[{ev.index + 1}/{ev.total}] {ev.name}"
+        r = ev.result
+        if ev.kind == "start":
+            say(f"=== {label} ({ev.stage_kind}) ===")
+        elif ev.kind == "skipped":
+            say(f"=== {label}: skipped (passed earlier, spec unchanged) ===")
+        elif r is not None:
+            word = "passed" if ev.kind == "passed" else "FAILED"
+            say(
+                f"--- {label} {word} in {r.elapsed_s:.1f}s "
+                f"({r.iterations} iteration(s)) ---"
+            )
+
+    return show
+
+
+def _report_pipeline(result: PipelineResult, args: argparse.Namespace) -> None:
+    print("\n" + result.summary(), file=sys.stderr)
+    failed = result.failed_stage
+    if failed is not None and failed.result is not None:
+        print(
+            f"\nstage {failed.name} failed:\n{failed.result.summary()}",
+            file=sys.stderr,
+        )
+        last = next(
+            (it for it in reversed(failed.result.iterations) if it.report), None
+        )
+        if last is not None and not args.quiet:
+            print("\nlast report:\n" + str(last.report), file=sys.stderr)
+        print(
+            "\nfix the stage file (or raise the limits) and run again with --resume; "
+            "the output stays at the last passing stage"
+            + (
+                ""
+                if args.write_failed
+                else " (--write-failed keeps the failed candidate)"
+            ),
+            file=sys.stderr,
+        )
+
+
+def _cmd_pipeline(args: argparse.Namespace, llm: BaseLLM | None) -> int:
+    out = Path(args.output)
+    if out.is_dir():
+        raise SystemExit(
+            f"jaz-forge pipeline: -o {out} is a directory; give a file path"
+        )
+    if args.resume and args.from_stage is not None:
+        print(
+            "jaz-forge pipeline: --resume and --from-stage cannot be used together",
+            file=sys.stderr,
+        )
+        return 2
+    from ._pipeline import discover_stages
+
+    try:  # fail on a bad spec directory before anything slow (Docker, the model)
+        discover_stages(args.spec_dir)
+    except ValueError as exc:
+        print(f"jaz-forge pipeline: {exc}", file=sys.stderr)
+        return 2
+    _prepare_sandbox(args)
+    llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout, args.api_key)
+    display = ProgressDisplay(enabled=not (args.no_progress or args.quiet))
+    display.start()
+    try:
+        kwargs = _common_kwargs(args, llm, display)
+        try:
+            result = pipeline(
+                args.spec_dir,
+                out,
+                tests_dir=args.tests_dir,
+                checkpoint_dir=args.checkpoint_dir,
+                resume=args.resume,
+                from_stage=args.from_stage,
+                history_dir=args.history_dir,
+                write_failed=args.write_failed,
+                on_stage=_stage_printer(args, display),
+                **kwargs,
+            )
+        except ValueError as exc:
+            display.stop()
+            print(f"jaz-forge pipeline: {exc}", file=sys.stderr)
+            return 2
+        display.stop()
+        _report_pipeline(result, args)
+    finally:
+        display.stop()
+    return 0 if result.passed else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jaz-forge",
@@ -524,6 +627,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common(i)
     i.set_defaults(func=_cmd_improve)
+
+    p = sub.add_parser(
+        "pipeline",
+        help="build a script stage by stage from a folder of spec files "
+        "(00-* generate, 01-*, 02-*... improve), with tests ratcheted and checkpoints",
+    )
+    p.add_argument(
+        "spec_dir",
+        help="folder of stage files: 00-core.md, 01-next.md, ... (.md/.txt, README ignored)",
+    )
+    p.add_argument("-o", "--output", required=True, help="script path to write")
+    p.add_argument(
+        "--tests-dir",
+        help="where to write the test files (default: next to the script)",
+    )
+    p.add_argument(
+        "--checkpoint-dir",
+        help="checkpoints and state.json (default: "
+        "<output folder>/.jaz-forge-pipeline/<output stem>)",
+    )
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue a previous run: skip leading stages that passed and whose spec "
+        "file is unchanged",
+    )
+    p.add_argument(
+        "--from-stage",
+        metavar="STAGE",
+        help="start at this stage (0-based index, file name or prefix such as 02), from the "
+        "previous stage's checkpoint",
+    )
+    _add_common(p)
+    p.set_defaults(func=_cmd_pipeline)
 
     c = sub.add_parser("check", help="run the checks only (no LLM)")
     c.add_argument("script")

@@ -340,6 +340,10 @@ jaz-forge improve legacy_tool.py --goal "Split main() into small functions"
 
 # just run the checks, no model
 jaz-forge check wordfreq.py --tests test_wordfreq.py
+
+# a folder of stage files: 00-* generate, 01-*, 02-* improve; tests locked forward,
+# every passing stage checkpointed (see "Pipelines" below)
+jaz-forge pipeline specs/ -o wordfreq.py --resume
 ```
 
 Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS` (default 900; `0` = the provider's default), `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
@@ -354,6 +358,54 @@ text/Markdown file; cannot be combined with `--goal`), `--api-base URL` (local O
 Starting a new script? `docs/spec-template.md` is a reusable spec template (purpose, CLI
 interface, behavior, output and exit codes, dependencies, edge cases, required tests); fill
 it in and pass it with `jaz-forge generate --spec-file docs/spec-template.md`.
+
+## Pipelines: build a script in stages
+
+A big script is easier to get right in steps. `jaz-forge pipeline <spec-dir> -o script.py` takes
+a folder with one Markdown (or text) file per stage:
+
+```
+specs/
+  00-core.md         # stage 0: the original spec          -> generate
+  01-fs-context.md   # stage 1: what to add or change      -> improve
+  02-reports.md      # stage 2: ...                        -> improve
+  README.md          # ignored (so are hidden files)
+```
+
+```bash
+jaz-forge pipeline specs/ -o dupfinder.py --stdlib-only --model openai/llama-3.1-8b-instruct \
+    --api-base http://HOST:1234/v1                  # run every stage
+jaz-forge pipeline specs/ -o dupfinder.py --resume    # after a failure: pick up where it stopped
+jaz-forge pipeline specs/ -o dupfinder.py --from-stage 02   # redo stage 2 onward
+```
+
+- **Order.** Files named `<number>-<name>.md|txt` (or `<number>_...`) run in numeric order
+  (`00-`, `01-`, `10-`); other files are then ignored. With no numbered files, every
+  `.md`/`.txt` file runs in alphabetical order. A missing directory or no stage files exits `2`.
+- **Stages.** Stage 0 runs `generate` with its file as the spec. Stage *i* >= 1 runs `improve` on
+  the latest passing script with its file as the goal. `--max-iterations`, `--max-calls`,
+  `--max-cost` and the other limits apply to **each stage**.
+- **Tests ratchet forward.** Each stage's tests are kept in their own file (`test_<stem>.py`,
+  then `test_<stem>_01_<name>.py`, `test_<stem>_02_<name>.py`, ...) and **locked** for every later
+  stage, which must keep all of them green. A pytest failure therefore names the stage whose
+  behavior was broken. The script is written to `-o` and the test files next to it (or into
+  `--tests-dir`) after every passing stage, so the last known-good build is always on disk.
+- **Checkpoints.** After each passing stage the script and all accumulated tests are saved in
+  `<checkpoint-dir>/<stage>/` (default `<output folder>/.jaz-forge-pipeline/<output stem>`,
+  `--checkpoint-dir` to change) and `state.json` records each stage's spec SHA-256, status,
+  iterations and time.
+- **A failing stage stops the run** (exit `1`); `-o` stays at the last passing stage.
+  `--write-failed` also saves the failed candidate under `<checkpoint-dir>/<stage>/failed/`.
+  `--history-dir DIR` keeps each stage's iteration history in `DIR/<stage>/`.
+- **`--resume`** skips the leading stages that passed and whose spec file is unchanged, and
+  continues at the first stage that failed or whose file was edited (every stage after it runs
+  again), starting from the previous stage's checkpoint. **`--from-stage STAGE`** starts at a
+  0-based index (`2`), a file name or prefix (`02-fs-context`), or a number written with a
+  leading zero (`02`), from the previous stage's checkpoint (an error if there is none). Without
+  either flag a run starts over from stage 0.
+
+From Python: `from jaz.forge import pipeline` gives a `PipelineResult` (`.passed`, `.stages`,
+`.files()`); `improve()` accepts `tests={"file.py": source, ...}` to lock several test files.
 
 ## Local servers: API keys and strict chat templates
 

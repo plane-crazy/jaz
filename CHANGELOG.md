@@ -78,6 +78,15 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   elapsed time (`  [1/10] generating script (direct): 14.2s`) instead of being wiped; the
   per-round result line and the final summary add a per-phase breakdown
   (`(32.8s: script 14.2s, tests 18.0s, checks 0.6s)`). `Iteration.phase_times` holds it.
+- **`jaz-forge pipeline <spec-dir> -o script.py`** (and `jaz.forge.pipeline()`): builds a script
+  in stages from a folder of `00-*.md`, `01-*.md`, ... files: stage 0 runs `generate`, each later
+  stage runs `improve` on the latest passing script. Tests ratchet forward: every stage's tests
+  are kept in their own file (`test_<stem>_01_<name>.py`, ...) and locked for all later stages.
+  Each passing stage is checkpointed with a `state.json` (spec SHA-256, status, iterations,
+  time), `-o` always holds the last passing build, a failing stage stops the run (exit 1), and
+  `--resume` / `--from-stage` / `--checkpoint-dir` / `--history-dir` / `--write-failed` continue
+  from a checkpoint. `improve(tests=...)` now also accepts a `{file name: source}` mapping and
+  `extra_tests_name=`.
 
 ## 0.2.1 — 2026-12-07
 
