@@ -359,3 +359,23 @@ def test_test_prompts_ask_for_cross_platform_paths(kind):
     task = _prompts.TASKS[kind]
     assert "tmp_path" in task and "pathlib.Path" in task and "os.path.join" in task
     assert "Windows and Linux" in task
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "write_tests",
+        "repair_tests",
+        "improve_tests",
+        "characterize",
+        "fix_characterization",
+    ],
+)
+def test_test_prompts_ask_for_genuine_negative_and_filter_fixtures(kind):
+    from jaz.forge import _prompts
+
+    task = _prompts.TASKS[kind]
+    assert "negative, boundary and filter-exclusion fixtures" in task
+    assert "passing trivially" in task
+    assert "equal byte" in task
+    assert "the filter itself is what excludes them" in task

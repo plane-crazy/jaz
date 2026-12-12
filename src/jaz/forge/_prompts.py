@@ -54,6 +54,10 @@ _TEST_RULES = """
 - Make the tests pass on both Windows and Linux: take files from `tmp_path` and build paths
   with `pathlib.Path` or `os.path.join` (never hardcoded `/` path strings or `/tmp`), and
   never create files in the current working directory.
+- Make negative, boundary and filter-exclusion fixtures genuinely exercise the branch under
+  test instead of passing trivially: give same-size/different-content files equal byte
+  lengths, and give files meant to be excluded by an extension or size filter otherwise
+  identical content, so the filter itself is what excludes them.
 - Import the script by its module name (the file name in `script_name` without `.py`).
 """.strip()
 

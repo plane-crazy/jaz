@@ -43,6 +43,8 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   `--tb=short` and check output is capped at 6,000 characters keeping head and tail
   (the pytest summary is always kept); test prompts ask for `tmp_path`/`pathlib` paths so
   tests pass on Windows and Linux.
+- forge prompts: test-writing rules ask for negative, boundary and filter-exclusion
+  fixtures that genuinely exercise the branch under test rather than passing trivially.
 
 ## 0.2.1 — 2026-12-07
 
