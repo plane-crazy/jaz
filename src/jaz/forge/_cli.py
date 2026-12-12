@@ -39,6 +39,8 @@ _WARNING = (
 #: Defaults of the command line (Brock's usual settings for slow local models).
 DEFAULT_MAX_CALLS = 30
 DEFAULT_LLM_TIMEOUT = 900.0
+#: Longest reply the model may write in one request (``--max-tokens``); ``0`` = provider default.
+DEFAULT_MAX_TOKENS = 10_000
 
 
 #: What the command line does when neither ``--nosandbox`` nor ``--no-sandbox`` is given:
@@ -94,6 +96,7 @@ def _build_llm(
     api_base: str | None,
     llm_timeout: float | None = None,
     api_key: str | None = None,
+    max_tokens: int | None = None,
 ) -> BaseLLM:
     model = model or os.environ.get("JAZ_FORGE_MODEL")
     if not model:
@@ -104,6 +107,13 @@ def _build_llm(
     if model.startswith("copilot:"):
         from ..llm import GitHubCopilotLLM
 
+        # The Copilot runtime builds the request body itself and rejects ``max_tokens``
+        # (and the timeout), so the flag cannot apply here.
+        if max_tokens:
+            print(
+                "note: --max-tokens is not supported by the Copilot backend; ignored",
+                file=sys.stderr,
+            )
         return GitHubCopilotLLM(model=model.removeprefix("copilot:"))
     from ..llm import LiteLLM
 
@@ -112,12 +122,29 @@ def _build_llm(
         params["api_base"] = api_base
     if llm_timeout:
         params["timeout"] = llm_timeout
+    if max_tokens:
+        params["max_tokens"] = max_tokens
     if api_key:
         params["api_key"] = api_key
     elif api_base and not _real_key_available(model):
         # Only for a custom endpoint, and only when nothing else supplies a key.
         params["api_key"] = PLACEHOLDER_API_KEY
     return LiteLLM(model=model, **params)
+
+
+def _max_tokens_arg(text: str) -> int:
+    """``--max-tokens``: a whole number, 0 or more (0 = unlimited)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"--max-tokens must be a whole number, got {text!r}"
+        ) from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(
+            f"--max-tokens must be 0 or more (0 = unlimited), got {value}"
+        )
+    return value
 
 
 def _add_common(p: argparse.ArgumentParser) -> None:
@@ -156,6 +183,14 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         help="argument for the smoke run `python script.py ARG...` (repeatable)",
     )
     p.add_argument("--notes", default="", help="other requirements, in plain words")
+    p.add_argument(
+        "--max-tokens",
+        type=_max_tokens_arg,
+        default=DEFAULT_MAX_TOKENS,
+        metavar="N",
+        help="longest reply the model may write per request (default 10000; 0 = the "
+        "provider's own default). Not supported by the Copilot backend",
+    )
     p.add_argument(
         "--mode",
         choices=["auto", "agent", "direct"],
@@ -365,7 +400,9 @@ def _cmd_generate(args: argparse.Namespace, llm: BaseLLM | None) -> int:
             f"jaz-forge generate: --tests-out {tests_target} is a directory; give a file path"
         )
     _prepare_sandbox(args)
-    llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout, args.api_key)
+    llm = llm or _build_llm(
+        args.model, args.api_base, args.llm_timeout, args.api_key, args.max_tokens
+    )
     display = ProgressDisplay(enabled=not (args.no_progress or args.quiet))
     display.start()
     try:
@@ -431,7 +468,9 @@ def _cmd_improve(args: argparse.Namespace, llm: BaseLLM | None) -> int:
             f"jaz-forge improve: -o {out} is a directory; give the path of the output file"
         )
     _prepare_sandbox(args)
-    llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout, args.api_key)
+    llm = llm or _build_llm(
+        args.model, args.api_base, args.llm_timeout, args.api_key, args.max_tokens
+    )
     display = ProgressDisplay(enabled=not (args.no_progress or args.quiet))
     display.start()
     try:
@@ -550,7 +589,9 @@ def _cmd_pipeline(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         print(f"jaz-forge pipeline: {exc}", file=sys.stderr)
         return 2
     _prepare_sandbox(args)
-    llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout, args.api_key)
+    llm = llm or _build_llm(
+        args.model, args.api_base, args.llm_timeout, args.api_key, args.max_tokens
+    )
     display = ProgressDisplay(enabled=not (args.no_progress or args.quiet))
     display.start()
     try:

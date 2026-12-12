@@ -98,6 +98,9 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   findings in it, and when the same failure repeats. (3) The progress label of a repair that
   rolled back says which attempt it builds on: `repairing tests (after failed pytest, mypy in
   attempt #2)`.
+- `jaz-forge --max-tokens N` (`generate`, `improve`, `pipeline`): caps how long a model reply may
+  be, default 10000; `0` leaves the provider's own default. Negative or non-numeric values are
+  rejected. The Copilot backend cannot take `max_tokens`, so it is ignored there with a note.
 
 ## 0.2.1 — 2026-12-07
 

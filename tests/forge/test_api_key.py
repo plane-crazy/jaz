@@ -80,7 +80,7 @@ def test_cli_flag_parsing_and_plumbing(monkeypatch):
 
     seen = {}
 
-    def fake_build(model, api_base, llm_timeout=None, api_key=None):
+    def fake_build(model, api_base, llm_timeout=None, api_key=None, max_tokens=None):
         seen.update(api_key=api_key, api_base=api_base)
         raise SystemExit(0)
 
