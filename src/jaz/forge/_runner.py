@@ -186,6 +186,77 @@ def _tool_command(module: str, python: str) -> list[str] | None:
     return None
 
 
+def autofix_sources(
+    sources: Mapping[str, str],
+    *,
+    python: str | None = None,
+    timeout: float = 60.0,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Apply ruff's *safe* fixes (unused imports, unsorted imports, ...) to ``sources``.
+
+    ``sources`` maps file names to source text. Returns ``{file name: fixed source}`` for the
+    files that changed only; nothing else is touched. Never passes ``--unsafe-fixes``.
+
+    Best effort: with ruff missing, failing, timing out, or producing a file that no longer
+    compiles, the affected files are simply left alone (an empty result). Files that do not
+    compile to begin with are not handed to ruff.
+    """
+    python = python or sys.executable
+    ruff = _tool_command("ruff", python)
+    if ruff is None:
+        return {}
+    todo: dict[str, str] = {}
+    for fname, source in sources.items():
+        if not source.strip():
+            continue
+        try:
+            compile(source, fname, "exec")
+        except (SyntaxError, ValueError):
+            continue
+        todo[fname] = source
+    if not todo:
+        return {}
+    try:
+        with _workdir(None) as wd:
+            for fname, source in todo.items():
+                (wd / fname).write_text(source, encoding="utf-8")
+            result = _run(
+                [
+                    *ruff,
+                    "check",
+                    "--isolated",
+                    "--no-cache",
+                    "--fix",
+                    "--exit-zero",
+                    "--quiet",
+                    # Sorting imports is not in ruff's default rule set; it is a safe fix.
+                    "--extend-select",
+                    "I",
+                    *todo,
+                ],
+                cwd=wd,
+                timeout=timeout,
+                env=scrubbed_env(env),
+                name="ruff-fix",
+            )
+            if not result.passed:  # ruff itself failed or timed out: skip the autofix
+                return {}
+            fixed: dict[str, str] = {}
+            for fname, before in todo.items():
+                after = (wd / fname).read_text(encoding="utf-8")
+                if after == before:
+                    continue
+                try:
+                    compile(after, fname, "exec")
+                except (SyntaxError, ValueError):
+                    continue
+                fixed[fname] = after
+            return fixed
+    except (OSError, ValueError):  # no usable ruff, unreadable file: no autofix
+        return {}
+
+
 def _import_sites(source: str) -> list[tuple[str, int]]:
     """``(top-level module, line)`` for every import in ``source``."""
     sites: list[tuple[str, int]] = []
@@ -397,6 +468,9 @@ def run_checks(
                 "pytest",
                 "-q",
                 "--no-header",
+                # Short tracebacks: the default ones can run to 20k+ characters, which
+                # overflows a small model's context before it reaches the failure.
+                "--tb=short",
                 "-p",
                 "no:cacheprovider",
                 "-o",
@@ -412,7 +486,8 @@ def run_checks(
         )
         if pytest_result.returncode == 5:
             pytest_result.output += (
-                "\nNo tests were collected: write `def test_...()` functions."
+                "\nNo tests were collected: the test file has no `test_*` functions (or "
+                "their names do not start with `test_`). Write `def test_...()` functions."
             )
         report.checks.append(pytest_result)
 

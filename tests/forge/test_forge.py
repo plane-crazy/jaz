@@ -556,13 +556,13 @@ def test_report_score_orders_failures_by_severity():
 
 def test_advisory_lint_does_not_block_a_passing_candidate(fake):
     pytest.importorskip("ruff")
-    untidy = FIXED.replace(
-        '"""Add two numbers."""', '"""Add two numbers."""\nimport os'
-    )
+    # An unused local: ruff reports it (F841) but only fixes it with --unsafe-fixes, so the
+    # safe autofix leaves it and the finding stays advisory.
+    untidy = FIXED + "\n\ndef _helper() -> None:\n    unused = 1\n"
     model = fake(write_script=fenced(untidy), write_tests=fenced(TESTS))
     result = generate("add", llm=model.llm, mode="direct")
     assert result.passed and len(result.iterations) == 1
-    assert "F401" in str(result.iterations[0].report)
+    assert "F841" in str(result.iterations[0].report)
     strict = generate(
         "add", llm=model.llm, mode="direct", strict_lint=True, max_iterations=1
     )

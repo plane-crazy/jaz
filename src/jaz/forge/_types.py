@@ -31,12 +31,29 @@ _PYTEST_COUNT = re.compile(r"(\d+) (?:failed|error)")
 _MAX_CHECK_OUTPUT = 6_000
 
 
-def _clip(text: str, limit: int = _MAX_CHECK_OUTPUT) -> str:
+def _clip(
+    text: str, limit: int = _MAX_CHECK_OUTPUT, keep_from: str | None = None
+) -> str:
+    """Cut ``text`` to about ``limit`` characters, keeping its head and (more of) its tail.
+
+    The tail gets 60% because that is where the verdict is: the last traceback lines, and for
+    pytest the ``short test summary info`` block. With ``keep_from`` (that marker) the tail
+    grows, up to 75%, so the whole last occurrence of the block survives.
+    """
     if len(text) <= limit:
         return text
-    half = limit // 2
-    omitted = len(text) - 2 * half
-    return f"{text[:half]}\n... [{omitted} characters omitted] ...\n{text[-half:]}"
+    tail = limit * 3 // 5
+    if keep_from is not None:
+        at = text.rfind(keep_from)
+        if at != -1:
+            at = text.rfind("\n", 0, at) + 1  # from the start of the marker's line
+            tail = min(max(tail, len(text) - at), limit * 3 // 4)
+    head = limit - tail
+    omitted = len(text) - head - tail
+    return (
+        f"{text[:head].rstrip()}\n[... truncated {omitted} characters ...]\n"
+        f"{text[len(text) - tail :].lstrip()}"
+    )
 
 
 @dataclass(frozen=True)
@@ -163,7 +180,10 @@ class CheckResult:
         head = f"[{status}] {self.name}"
         if self.returncode is not None and not self.skipped:
             head += f" (exit code {self.returncode})"
-        body = _clip(self.output.strip())
+        body = _clip(
+            self.output.strip(),
+            keep_from="short test summary info" if self.name == "pytest" else None,
+        )
         return (
             f"{head}\n{body}" if body and (not self.passed or self.advisory) else head
         )

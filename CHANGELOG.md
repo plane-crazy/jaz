@@ -31,6 +31,18 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   command, exit code and stderr; ruff is advisory unless `--strict-lint`; repairs start from
   the best-scoring candidate and a failed run returns that one; clearer `imports` messages;
   raw replies saved with `--history-dir`.
+- `jaz-forge improve --goal-file FILE`: read the improvement goal from a text/Markdown file,
+  mirroring `generate --spec-file`. Giving both `--goal` and `--goal-file`, or an empty or
+  unreadable `--goal-file`, is an error.
+- `docs/spec-template.md`: a reusable spec template for new scripts (purpose, CLI, behavior,
+  output and exit codes, dependencies, edge cases, required tests).
+- `jaz-forge` reliability: safe `ruff check --fix` (unused/unsorted imports) is applied to
+  the model's own files before each round is judged (never to locked tests or the original
+  script); test repair also triggers on test-file lint/type errors and on the same pytest
+  failure twice in a row, and an empty test file is a clear pytest failure; pytest runs with
+  `--tb=short` and check output is capped at 6,000 characters keeping head and tail
+  (the pytest summary is always kept); test prompts ask for `tmp_path`/`pathlib` paths so
+  tests pass on Windows and Linux.
 
 ## 0.2.1 — 2026-12-07
 
@@ -542,8 +554,3 @@ LICENSE file that has always shipped.
 - Invalid ATIF trace shapes raise `ValueError` rather than failing obscurely.
 - `FatalError` stays fatal inside eval harnesses.
 - Removed a bogus `service_tier=batch` pricing discount from cost accounting.
-- `jaz-forge improve --goal-file FILE`: read the improvement goal from a text/Markdown file,
-  mirroring `generate --spec-file`. Giving both `--goal` and `--goal-file`, or an empty or
-  unreadable `--goal-file`, is an error.
-- `docs/spec-template.md`: a reusable spec template for new scripts (purpose, CLI, behavior,
-  output and exit codes, dependencies, edge cases, required tests).

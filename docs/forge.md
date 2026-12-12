@@ -132,6 +132,31 @@ real-error rules `E9`, `F63`, `F7` and `F82` (syntax errors, invalid comparisons
 names), which still do. `--strict-lint` / `strict_lint=True` fails on any finding; `--no-lint`
 skips ruff. A round with only advisory findings counts as passed.
 
+### Automatic safe lint fixes
+
+When ruff is installed (and lint is on), `ruff check --fix` (safe fixes only, never
+`--unsafe-fixes`; unused imports, import sorting, ...) runs on each candidate **before** it is
+judged, and the cleaned source is what is checked, recorded and written. Only files the model
+wrote are touched: in `generate`, the script and tests; in `improve`, the script and the new
+`extra` tests. Your locked tests (and, while characterization tests are being written, the
+original script) are never modified. With no ruff, or if it fails, the fix is skipped.
+
+### Which step repairs what
+
+Each repair round asks the model to look at the tests first when they may be at fault: pytest
+failed (this includes a test file with no `test_*` functions, which pytest reports as exit code
+5), the tests have a syntax error, or ruff/mypy report findings in the tests file. If the last
+two rounds failed pytest on exactly the same tests, the test-repair step is told so (the script
+did not fix it, so suspect the tests: Unix-only paths, files outside `tmp_path`, wrong
+expectations). If the only failures are lint/type findings in the tests file, the script is
+left alone. In `improve` the same logic applies to the new tests only; locked tests never change.
+
+pytest runs with `--tb=short`, and each check's output in a repair prompt is capped at 6,000
+characters (head and tail kept, `[... truncated N characters ...]` in between, the pytest
+`short test summary info` block always kept) so a failure cannot overflow a small model's
+context. The test-writing prompts also ask for `tmp_path` and `pathlib` paths so tests pass on
+Windows and Linux.
+
 ### Best-so-far
 
 Rounds can get worse (a repair that fixes the logic but breaks the syntax). Every report has a

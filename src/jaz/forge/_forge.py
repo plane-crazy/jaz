@@ -25,6 +25,7 @@ feed the report back.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import traceback
 from collections.abc import Callable
@@ -49,7 +50,7 @@ from ._direct import (
     looks_local,
     render_messages,
 )
-from ._runner import run_checks
+from ._runner import autofix_sources, run_checks
 from ._types import (
     Candidate,
     Constraints,
@@ -171,6 +172,35 @@ class _Run:
             typecheck=self.typecheck,
             python=self.python,
             on_check=lambda name: self.phase(f"running checks ({name})"),
+        )
+
+    def autofix(self, candidate: Candidate, *, fix_script: bool = True) -> Candidate:
+        """Apply ruff's safe fixes to the candidate's own files before they are judged.
+
+        Only what the model wrote is touched: ``candidate.script`` (unless ``fix_script`` is
+        false) and ``candidate.tests`` (the generated tests, or in ``improve`` the new
+        ``extra`` tests). Locked tests live in ``self.locked``, never in a candidate, and are
+        never passed to ruff. No-op without ruff or with ``lint=False``.
+        """
+        if not self.lint:
+            return candidate
+        files: dict[str, str] = {}
+        if fix_script:
+            files[self.script_name] = candidate.script
+        if candidate.tests.strip():
+            files[self.tests_name] = candidate.tests
+        if not files:
+            return candidate
+        try:
+            fixed = autofix_sources(files, python=self.python, timeout=self.timeout)
+        except Exception:  # autofix is a nicety; it must never break a run
+            logger.debug("ruff autofix failed", exc_info=True)
+            return candidate
+        if not fixed:
+            return candidate
+        return Candidate(
+            script=fixed.get(self.script_name, candidate.script),
+            tests=fixed.get(self.tests_name, candidate.tests),
         )
 
     def _self_check_tool(self) -> Callable[[str, str], RunReport]:
@@ -419,6 +449,8 @@ def _step(
         run.note_failure(exc, text)
         return _record(run, history, phase, start, mode, None, None, text), None
     run.pending_hint = None
+    # The baseline's script is the user's original: only the tests written for it are tidied.
+    candidate = run.autofix(candidate, fix_script=phase != "baseline")
     report = run.check(candidate)
     return _record(run, history, phase, start, mode, candidate, report), None
 
@@ -451,14 +483,88 @@ def _regression_note(history: list[Iteration], base: Iteration) -> str | None:
     )
 
 
+def _output_mentions(output: str, name: str) -> bool:
+    """Whether a tool's output has a finding located in file ``name`` (``name:line...``)."""
+    return any(line.lstrip().startswith(f"{name}:") for line in output.splitlines())
+
+
 def _tests_suspect(report: RunReport | None, tests_name: str) -> bool:
-    """Whether the tests may be at fault: pytest failed, or the syntax check hit the tests file."""
+    """Whether the tests may be at fault, so the model should look at them before the script.
+
+    True when pytest failed (that includes collecting no tests at all, exit code 5), when the
+    syntax check hit the tests file, or when ruff or mypy fail with findings located in the
+    tests file.
+    """
     if report is None:
         return False
     for c in report.failed:
-        if c.name == "pytest" or (c.name == "syntax" and tests_name in c.output):
+        if c.name == "pytest":
+            return True
+        if c.name in ("syntax", "ruff", "mypy") and _output_mentions(
+            c.output, tests_name
+        ):
             return True
     return False
+
+
+def _only_tests_lint(report: RunReport | None, tests_name: str) -> bool:
+    """Whether every failure is a ruff/mypy finding in the tests file alone.
+
+    Then the script is fine as it is; rewriting it could only break something.
+    """
+    if report is None or not report.failed:
+        return False
+    for c in report.failed:
+        if c.name not in ("ruff", "mypy"):
+            return False
+        lines = [
+            ln for ln in c.output.splitlines() if re.match(r"^\S+?:\d+:", ln.strip())
+        ]
+        if not lines or any(
+            not ln.strip().startswith(f"{tests_name}:") for ln in lines
+        ):
+            return False
+    return True
+
+
+_SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (\S+)", re.MULTILINE)
+
+
+def _pytest_signature(report: RunReport | None) -> frozenset[str]:
+    """What pytest failed on, for spotting the same failure twice: the failing test node ids
+    (``FAILED path::test - message`` lines of the short summary), else the output's last
+    lines with digits blanked. Empty if pytest passed or did not run."""
+    if report is None:
+        return frozenset()
+    for c in report.failed:
+        if c.name != "pytest" or c.skipped:
+            continue
+        ids = {m.group(2) for m in _SUMMARY_LINE.finditer(c.output)}
+        if ids:
+            return frozenset(ids)
+        tail = [ln for ln in c.output.strip().splitlines() if ln.strip()][-3:]
+        return frozenset({re.sub(r"\d+", "N", " ".join(tail))}) if tail else frozenset()
+    return frozenset()
+
+
+def _repeat_note(history: list[Iteration]) -> str | None:
+    """A note for the test-repair step when the last two rounds failed pytest the same way.
+
+    Fixing the script twice did not help, so the tests (or what they assume about the
+    platform: paths, line endings, the working directory) are the likely culprit.
+    """
+    seen = [it for it in history if it.candidate is not None and it.report is not None]
+    if len(seen) < 2:
+        return None
+    sig = _pytest_signature(seen[-1].report)
+    if not sig or sig != _pytest_signature(seen[-2].report):
+        return None
+    return (
+        f"Attempts #{seen[-2].index} and #{seen[-1].index} failed pytest in exactly the same "
+        "way, so changing the script did not help: the tests themselves are probably wrong. "
+        "Look for hardcoded Unix paths, files outside `tmp_path`, wrong expected values or "
+        "assumptions the spec does not make, and fix the tests."
+    )
 
 
 _COMMON_DOC = """
@@ -563,7 +669,11 @@ def generate(
                     script=c.script,
                     tests=c.tests,
                     report=report,
+                    note=_repeat_note(history),
                 )
+            if _only_tests_lint(report, run.tests_name):
+                # Only the tests have lint/type errors: the script passed, leave it alone.
+                return Candidate(script=c.script, tests=tests)
             script = run.write(
                 "repair_script",
                 spec=spec,
@@ -731,7 +841,10 @@ def improve(
                         locked_tests=tests,
                         extra_tests=c.tests or None,
                         report=report,
+                        note=_repeat_note(history),
                     )
+                if _only_tests_lint(report, run.tests_name):
+                    return Candidate(script=c.script, tests=extra)
                 new = run.write(
                     "improve_script",
                     goal=goal,

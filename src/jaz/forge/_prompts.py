@@ -51,6 +51,9 @@ Rules for the script:
 _TEST_RULES = """
 - Use only the standard library and pytest (`tmp_path`, `monkeypatch`, `capsys` are fine);
   no network access. Each test is a `def test_...()` that finishes in a few seconds.
+- Make the tests pass on both Windows and Linux: take files from `tmp_path` and build paths
+  with `pathlib.Path` or `os.path.join` (never hardcoded `/` path strings or `/tmp`), and
+  never create files in the current working directory.
 - Import the script by its module name (the file name in `script_name` without `.py`).
 """.strip()
 
@@ -76,10 +79,12 @@ given, read it: it says which attempt you are fixing.
 {_SCRIPT_RULES}
 """.strip(),
     "repair_tests": f"""
-`script` implements `spec`; `tests` are its pytest tests; `report` shows a pytest failure.
-Decide whether the TESTS are wrong (they contradict `spec`, or test something `spec` does not
-ask for). If so, return the complete corrected test module. If the tests are right, return
-them unchanged. Never weaken a test just to make it pass.
+`script` implements `spec`; `tests` are its pytest tests; `report` shows what failed: a pytest
+failure, no tests collected (the module needs `def test_...()` functions), or lint/type errors
+in the test file. Decide whether the TESTS are wrong (they contradict `spec`, test something
+`spec` does not ask for, depend on the platform, or have errors of their own). If so, return
+the complete corrected test module. If the tests are right, return them unchanged. If `note` is
+given, read it. Never weaken a test just to make it pass.
 {_TEST_RULES}
 """.strip(),
     "improve_script": f"""
@@ -96,7 +101,7 @@ fix every failure it lists. If `note` is given, read it. Return the complete new
 whatever you write. Write a pytest module with NEW tests only for what `goal` adds or
 changes. If `goal` adds no new behavior, return just the comment `# no new tests`. If
 `extra_tests` and `report` are given, they are the previous attempt and its result: return
-a corrected module.
+a corrected module. If `note` is given, read it.
 {_TEST_RULES}
 """.strip(),
     "characterize": f"""
