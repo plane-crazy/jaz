@@ -17,12 +17,15 @@ scripts** with a model and keeping them honest with tests:
    stay green: your tests are *locked* (run unchanged every time; the model cannot edit
    them), and new tests the model writes go in a separate file.
 
-> **Safety: this runs model-written code on your machine.** Each check is a subprocess
-> with a wall-clock timeout (the whole process group is killed on POSIX), in a temporary
-> directory, with credential-looking environment variables (`*_API_KEY`, `*TOKEN*`,
-> `*SECRET*`, `*PASSWORD*`, `*CREDENTIAL*`) removed. That is **process isolation, not a
-> security sandbox**: the code runs as you and can read your files and use the network.
-> Review what it writes, or run forge inside a container or VM.
+> **Safety.** The `jaz-forge` command runs the code a model wrote inside a **Docker sandbox by
+> default** (see [Docker sandbox](#docker-sandbox)): only the smoke run and pytest execute that
+> code, and they run in a throwaway container with no network. With `--nosandbox` (or from
+> Python, where `sandbox="none"` is the default) each check is instead a subprocess with a
+> wall-clock timeout (the whole process group is killed on POSIX), in a temporary directory,
+> with credential-looking environment variables (`*_API_KEY`, `*TOKEN*`, `*SECRET*`,
+> `*PASSWORD*`, `*CREDENTIAL*`) removed. That is **process isolation, not a security
+> sandbox**: the code runs as you and can read your files and use the network. Review what it
+> writes, or run forge inside a container or VM.
 
 ## Modes: `agent`, `direct`, `auto`
 
@@ -170,6 +173,63 @@ passes, `result.candidate` (and `--write-failed`) is the best candidate, not the
 Each round's raw model replies are saved as `replies.txt` in `--history-dir`, so you can see
 exactly what the model wrote around its code block.
 
+## Docker sandbox
+
+`jaz-forge generate`, `improve` and `check` run **only the steps that execute generated code**,
+the `smoke` run and `pytest`, in a hardened container. The static checks (`syntax`, `imports`,
+`ruff`, `mypy`) only read the source and stay on the host, with your tool versions and speed.
+Each container is started with `docker run --rm` and:
+
+- `--network=none`, a `--read-only` root filesystem and a 256 MB `--tmpfs /tmp` (pytest's
+  `tmp_path` lives there, via `--basetemp=/tmp/pytest-tmp`);
+- the temporary workspace mounted **read-only** at `/work` (`-v <dir>:/work:ro -w /work`);
+- `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user 65534:65534`;
+- `--pids-limit=256`, `--memory=1g`, `--cpus=2`;
+- none of your environment variables: only `PYTHONDONTWRITEBYTECODE`, `PYTHONIOENCODING`,
+  `PYTHONPATH`, `HOME=/tmp` and `TMPDIR=/tmp`.
+
+Every container gets a unique `--name jaz-forge-<id>`; on a timeout (or Ctrl+C) forge runs
+`docker rm -f <name>`, so none is left running.
+
+**Before the first model call** (and before `check` runs anything) forge verifies that the
+`docker` CLI is on `PATH` and `docker info` succeeds, and that the image exists. If Docker is
+missing or stopped, the run stops at once with a message that says to start Docker Desktop /
+the daemon or pass `--nosandbox`: no LLM calls are wasted.
+
+The default image is `jaz-forge-sandbox:py312`. If it does not exist forge builds it once from
+`FROM python:3.12-slim` + `pip install pytest` (one status line explains the pause; it needs
+network access for that first build only). `--sandbox-image IMAGE` uses your own image, which
+must already exist and contain `python` and `pytest` (and any packages the script may import:
+the default image has the standard library and pytest only, so scripts that need third-party
+packages need a custom image, or `--nosandbox`). The sandbox's Python is the image's (3.12 by
+default), not the one running forge.
+
+Differences you will notice: the script cannot write into its own directory (it is read-only;
+write to `tmp_path` / `/tmp`), has no network, and cannot see your files. Containers are only
+as strong as Docker's isolation; this is not a guarantee against a runtime or kernel bug.
+
+```
+jaz-forge generate "..." -o tool.py                       # sandboxed (default)
+jaz-forge generate "..." -o tool.py --sandbox-image my/py:3.13
+jaz-forge generate "..." -o tool.py --nosandbox           # as before: local subprocess
+jaz-forge generate "..." -o tool.py --no-sandbox          # same thing
+```
+
+**Windows 11.** Install Docker Desktop (WSL 2 backend), start it and wait for "Engine running".
+Keep running `jaz-forge` from PowerShell as usual: only the `smoke` and `pytest` steps go
+through `docker run`, and the CLI itself stays on Windows. forge's temporary workspace is under
+`%TEMP%` (inside your user profile), which Docker Desktop shares with its Linux VM by default,
+so the `-v C:\Users\...\Temp\jaz-forge-xxxx:/work:ro` mount works without setup. The first
+run builds the image (a short pull of `python:3.12-slim`); after that it is instant. If you
+see "Docker is installed but its daemon is not reachable", Docker Desktop is not running yet.
+On a Linux host with SELinux enforcing, forge adds the `z` label to the mount automatically.
+
+From Python the default is unchanged, for backward compatibility:
+`generate(..., sandbox="docker", sandbox_image=None)`, `improve(...)` and
+`run_checks(..., sandbox="docker")` opt in, and a missing Docker raises
+`jaz.forge.SandboxError` before any model call (`jaz.forge.ensure_docker_sandbox()` runs the
+preflight on its own).
+
 ## Python API
 
 ```python
@@ -256,7 +316,7 @@ jaz-forge check wordfreq.py --tests test_wordfreq.py
 
 Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS`, `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
 (repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations`, `--max-turns` (agent mode, default 6),
-`--max-cost`, `--max-calls`, `--timeout`, `--no-run`, `--no-lint`, `--strict-lint`, `--typecheck`,
+`--max-cost`, `--max-calls`, `--timeout`, `--nosandbox` / `--no-sandbox`, `--sandbox-image IMAGE`, `--no-run`, `--no-lint`, `--strict-lint`, `--typecheck`,
 `--self-check`, `--spec-file FILE`, `--tests-out PATH`, `--write-failed` (by default nothing
 is written unless every check passed), `--goal-file FILE` (read the `improve` goal from a
 text/Markdown file; cannot be combined with `--goal`), `--api-base URL` (local OpenAI-compatible server) and
@@ -331,7 +391,9 @@ one.
 
 ## Limitations
 
-- Isolation is a subprocess, not a sandbox (see above).
+- With `--nosandbox` (and in the Python API unless `sandbox="docker"`), isolation is a
+  subprocess, not a sandbox; the Docker sandbox needs Docker and covers only the smoke run and
+  pytest (see above).
 - The checks run on one interpreter; `python_version` is told to the model, not enforced.
   Pass `python=` / run forge under the version you target.
 - Allowed dependencies are checked statically from top-level imports; they are not

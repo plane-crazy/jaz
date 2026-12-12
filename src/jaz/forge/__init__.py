@@ -26,14 +26,18 @@ stay green, and ``run_checks(script, tests)`` is the harness alone, with no LLM.
 There is also a command line, ``jaz-forge`` (or ``python -m jaz.forge``).
 
 .. warning::
-   Generated code runs **on your machine**, as you, in a subprocess with a timeout and a
-   scrubbed environment in a temporary directory. That is process isolation, not a security
-   sandbox: the code can read your files and use the network. Read what the model wrote, or
-   run forge inside a container or VM.
+   By default the library runs generated code **on your machine**, as you, in a subprocess
+   with a timeout and a scrubbed environment in a temporary directory. That is process
+   isolation, not a security sandbox: the code can read your files and use the network. Pass
+   ``sandbox="docker"`` to ``generate`` / ``improve`` / ``run_checks`` to run the smoke run and
+   pytest in a hardened, network-less container instead (the ``jaz-forge`` command does this
+   by default; ``--nosandbox`` turns it off). Otherwise read what the model wrote, or run
+   forge inside a container or VM.
 """
 
 from ._forge import generate, improve, write_script, write_tests
 from ._runner import run_checks, scrubbed_env
+from ._sandbox import SandboxError, ensure_docker_sandbox
 from ._types import (
     Candidate,
     CheckResult,
@@ -52,6 +56,8 @@ __all__ = [
     "Iteration",
     "PhaseEvent",
     "RunReport",
+    "SandboxError",
+    "ensure_docker_sandbox",
     "generate",
     "improve",
     "run_checks",

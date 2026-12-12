@@ -45,6 +45,15 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   tests pass on Windows and Linux.
 - forge prompts: test-writing rules ask for negative, boundary and filter-exclusion
   fixtures that genuinely exercise the branch under test rather than passing trivially.
+- **Docker sandbox for `jaz-forge`, on by default.** The smoke run and pytest (the only steps
+  that execute generated code) run in a throwaway `--network=none`, read-only, capability-less
+  container (`--memory=1g --cpus=2 --pids-limit=256`, workspace mounted `:ro`); `syntax`,
+  `imports`, `ruff` and `mypy` stay on the host. `--nosandbox` / `--no-sandbox` restore the
+  local-subprocess behaviour and its warning; `--sandbox-image IMAGE` picks the image (default
+  `jaz-forge-sandbox:py312`, built once from `python:3.12-slim` + pytest). Docker is checked
+  before any model call, with a clear error if it is missing or stopped. The Python API is
+  unchanged by default (`sandbox="none"`); pass `sandbox="docker"` to opt in. See
+  `docs/forge.md`.
 - `jaz-forge` progress: each finished phase stays on screen as a permanent line with its
   elapsed time (`  [1/10] generating script (direct): 14.2s`) instead of being wiped; the
   per-round result line and the final summary add a per-phase breakdown

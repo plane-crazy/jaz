@@ -51,6 +51,7 @@ from ._direct import (
     render_messages,
 )
 from ._runner import autofix_sources, run_checks
+from ._sandbox import ensure_docker_sandbox
 from ._types import (
     Candidate,
     Constraints,
@@ -100,9 +101,13 @@ class _Run:
         self_check: bool,
         on_iteration: Callable[[Iteration], None] | None,
         on_phase: Callable[[PhaseEvent], None] | None = None,
+        sandbox: Literal["none", "docker"] = "none",
+        sandbox_image: str | None = None,
     ) -> None:
         if max_iterations < 1:
             raise ValueError(f"max_iterations must be >= 1, got {max_iterations}")
+        if sandbox not in ("none", "docker"):
+            raise ValueError(f"sandbox must be 'none' or 'docker', got {sandbox!r}")
         if mode not in ("auto", "agent", "direct"):
             raise ValueError(f"mode must be 'auto', 'agent' or 'direct', got {mode!r}")
         if not script_name.endswith(".py") or not Path(script_name).stem.isidentifier():
@@ -128,6 +133,8 @@ class _Run:
         self.strict_lint = strict_lint
         self.typecheck = typecheck
         self.python = python
+        self.sandbox = sandbox
+        self.sandbox_image = sandbox_image
         self.self_check = self_check
         self.on_iteration = on_iteration
         self.on_phase = on_phase
@@ -198,6 +205,8 @@ class _Run:
             typecheck=self.typecheck,
             python=self.python,
             on_check=lambda name: self.phase(f"running checks ({name})"),
+            sandbox=self.sandbox,
+            sandbox_image=self.sandbox_image,
         )
 
     def autofix(self, candidate: Candidate, *, fix_script: bool = True) -> Candidate:
@@ -242,6 +251,10 @@ class _Run:
 
     def ambient(self) -> ExitStack:
         """Open the run-wide context: metered LLM override, scoped inputs, warning capture."""
+        # Docker must be up before any model call: a stopped daemon fails here, not after the
+        # first (paid, slow) generation.
+        if self.sandbox == "docker":
+            self.sandbox_image = ensure_docker_sandbox(self.sandbox_image)
         # Fail fast on a missing/invalid LLM config rather than recording it as
         # `max_iterations` failed iterations.
         inner = self.llm if self.llm is not None else get_config().llm
@@ -629,6 +642,13 @@ _COMMON_DOC = """
         on_phase: Called with a :class:`PhaseEvent` whenever the run moves to a new step
             (writing the script, writing tests, repairing, running a check), for live
             progress display.
+        sandbox: ``"none"`` (the library default, unchanged) runs the smoke run and pytest as
+            subprocesses of this Python; ``"docker"`` runs them in a hardened ``--network=none``
+            container. The ``jaz-forge`` command line defaults to ``"docker"``. With
+            ``"docker"``, Docker is checked **before the first model call** and
+            :class:`jaz.forge.SandboxError` is raised if it is missing or stopped.
+        sandbox_image: Image for ``sandbox="docker"`` (default ``jaz-forge-sandbox:py312``,
+            built on first use).
 """
 
 
@@ -652,6 +672,8 @@ def generate(
     self_check: bool = False,
     on_iteration: Callable[[Iteration], None] | None = None,
     on_phase: Callable[[PhaseEvent], None] | None = None,
+    sandbox: Literal["none", "docker"] = "none",
+    sandbox_image: str | None = None,
 ) -> ForgeResult:
     """Generate a script and its pytest tests from ``spec``, then repair until green.
 
@@ -685,6 +707,8 @@ def generate(
         self_check=self_check,
         on_iteration=on_iteration,
         on_phase=on_phase,
+        sandbox=sandbox,
+        sandbox_image=sandbox_image,
     )
     history: list[Iteration] = []
 
@@ -762,6 +786,8 @@ def improve(
     self_check: bool = False,
     on_iteration: Callable[[Iteration], None] | None = None,
     on_phase: Callable[[PhaseEvent], None] | None = None,
+    sandbox: Literal["none", "docker"] = "none",
+    sandbox_image: str | None = None,
 ) -> ForgeResult:
     """Improve an existing script toward ``goal`` while its tests stay green.
 
@@ -795,6 +821,8 @@ def improve(
         self_check=self_check,
         on_iteration=on_iteration,
         on_phase=on_phase,
+        sandbox=sandbox,
+        sandbox_image=sandbox_image,
     )
     locked_name = tests_name or f"test_{module}.py"
     extra_name = f"test_{module}_extra.py"

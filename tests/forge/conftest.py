@@ -97,3 +97,14 @@ def fenced(code: str, prose: str = "") -> str:
 @pytest.fixture
 def fake() -> Callable[..., FakeModel]:
     return FakeModel
+
+
+@pytest.fixture(autouse=True)
+def _no_docker_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ``jaz-forge`` command sandboxes in Docker by default; the suite must not need a
+    Docker daemon, so the CLI default is ``none`` here. ``test_sandbox.py`` sets it back to
+    ``docker`` (with Docker mocked) to test the real default."""
+    from jaz.forge import _cli, _sandbox
+
+    monkeypatch.setattr(_cli, "DEFAULT_SANDBOX", "none")
+    monkeypatch.setattr(_sandbox, "_READY", set())

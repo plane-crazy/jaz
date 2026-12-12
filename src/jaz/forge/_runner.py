@@ -1,8 +1,10 @@
 """Run a candidate script and its tests in a throwaway directory, and report what happened.
 
-**This is process isolation, not a security sandbox.** The candidate runs as an ordinary
-subprocess of your Python, as your user, on your machine, with your network and your
-filesystem permissions. What the runner does give you:
+**With the default ``sandbox="none"`` this is process isolation, not a security sandbox.** The
+candidate runs as an ordinary subprocess of your Python, as your user, on your machine, with
+your network and your filesystem permissions. (``sandbox="docker"`` runs the two steps that
+execute generated code, the smoke run and pytest, in a container instead: see
+:mod:`jaz.forge._sandbox`.) What the runner does give you:
 
 - a fresh temporary working directory per run, deleted afterwards;
 - a wall-clock timeout per subprocess, after which the whole process group is killed (POSIX);
@@ -30,8 +32,9 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+from . import _sandbox
 from ._types import CheckResult, Constraints, RunReport
 
 if TYPE_CHECKING:
@@ -74,9 +77,13 @@ def _run(
     env: Mapping[str, str],
     name: str,
     describe: str | None = None,
+    cleanup: Callable[[], None] | None = None,
 ) -> CheckResult:
     """Run ``cmd``; with ``describe`` (the smoke run) keep stdout and stderr apart and report
-    the command, its exit code and both streams, so the model can see exactly what happened."""
+    the command, its exit code and both streams, so the model can see exactly what happened.
+
+    ``cleanup`` (sandboxed runs: ``docker rm -f <container>``) is called when the run times out
+    or is interrupted, because killing the ``docker`` client does not stop the container."""
     start = time.monotonic()
     posix = os.name == "posix"
     proc = subprocess.Popen(
@@ -95,7 +102,14 @@ def _run(
     timed_out = False
     try:
         out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException as exc:
+        # Timed out, or interrupted (Ctrl+C): stop the container first, then the client.
+        if cleanup is not None:
+            cleanup()
+        if not isinstance(exc, subprocess.TimeoutExpired):
+            proc.kill()
+            proc.communicate()
+            raise
         if posix:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -347,6 +361,8 @@ def run_checks(
     workdir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     on_check: Callable[[str], None] | None = None,
+    sandbox: Literal["none", "docker"] = "none",
+    sandbox_image: str | None = None,
 ) -> RunReport:
     """Write the script and tests to a fresh directory and run every check on them.
 
@@ -382,13 +398,29 @@ def run_checks(
             always removed.
         on_check: Called with each check's name (``syntax``, ``imports``, ``smoke``,
             ``pytest``, ``ruff``, ``mypy``) just before it runs; for progress display.
+        sandbox: ``"none"`` (the default here, as before) runs the smoke run and pytest as
+            ordinary subprocesses of this Python. ``"docker"`` runs just those two, which
+            execute the generated code, in a hardened ``--network=none`` container (see
+            :mod:`jaz.forge._sandbox`); ``syntax``, ``imports``, ``ruff`` and ``mypy`` only read
+            the source and always run on the host. ``python`` does not apply to sandboxed runs
+            (the container's own ``python`` is used). Raises
+            :class:`jaz.forge.SandboxError` if Docker is missing or stopped.
+        sandbox_image: The Docker image for ``sandbox="docker"`` (default
+            ``jaz-forge-sandbox:py312``, built on first use). Needs ``python`` and ``pytest``.
 
     Returns:
         A :class:`RunReport`; ``report.passed`` is true iff nothing failed.
 
-    This runs the candidate on your machine — see the module docstring: it is a
-    subprocess with a timeout, not a sandbox.
+    With ``sandbox="none"`` this runs the candidate on your machine — see the module
+    docstring: a subprocess with a timeout, not a sandbox. With ``sandbox="docker"`` the
+    smoke run and pytest run in a container instead.
     """
+    if sandbox not in ("none", "docker"):
+        raise ValueError(f"sandbox must be 'none' or 'docker', got {sandbox!r}")
+    if sandbox == "docker":
+        sandbox_image = _sandbox.ensure_docker_sandbox(
+            sandbox_image
+        )  # fail before running
     constraints = constraints or Constraints()
     python = python or sys.executable
     stem = Path(script_name).stem
@@ -442,28 +474,45 @@ def run_checks(
         for fname, source in test_files.items():
             (wd / fname).write_text(source, encoding="utf-8")
         run_env["PYTHONPATH"] = str(wd)
+        if sandbox == "docker":
+            _sandbox.make_readable(wd)
+
+        def launch(argv: list[str]) -> tuple[list[str], Callable[[], None] | None]:
+            """The command for a step that executes generated code, and its cleanup hook."""
+            if sandbox != "docker":
+                return [python, *argv], None
+            cname = _sandbox.container_name()
+            assert sandbox_image is not None
+            cmd = _sandbox.docker_run_command(
+                ["python", *argv], workdir=wd, image=sandbox_image, name=cname
+            )
+            return cmd, lambda: _sandbox.remove_container(cname)
 
         if run_script:
             announce("smoke")
         if run_script:
             args = smoke_args_for(script, constraints)
+            cmd, cleanup = launch([script_name, *args])
             smoke = _run(
-                [python, script_name, *args],
+                cmd,
                 cwd=wd,
                 timeout=timeout,
                 env=run_env,
                 name="smoke",
                 describe=" ".join(["python", script_name, *args]),
+                cleanup=cleanup,
             )
+            if sandbox == "docker":
+                smoke.output += _sandbox.advice(smoke.returncode)
             smoke.output += _smoke_advice(constraints, args, smoke)
             report.checks.append(smoke)
         else:
             report.checks.append(CheckResult(name="smoke", passed=True, skipped=True))
 
         announce("pytest")
-        pytest_result = _run(
+        in_box = sandbox == "docker"
+        cmd, cleanup = launch(
             [
-                python,
                 "-m",
                 "pytest",
                 "-q",
@@ -476,14 +525,22 @@ def run_checks(
                 "-o",
                 "addopts=",
                 "--rootdir",
-                str(wd),
+                _sandbox.WORKDIR if in_box else str(wd),
+                # The workspace is read-only in the sandbox: `tmp_path` lives in /tmp.
+                *([f"--basetemp={_sandbox.PYTEST_BASETEMP}"] if in_box else []),
                 *test_files,
-            ],
+            ]
+        )
+        pytest_result = _run(
+            cmd,
             cwd=wd,
             timeout=timeout,
             env=run_env,
             name="pytest",
+            cleanup=cleanup,
         )
+        if in_box:
+            pytest_result.output += _sandbox.advice(pytest_result.returncode)
         if pytest_result.returncode == 5:
             pytest_result.output += (
                 "\nNo tests were collected: the test file has no `test_*` functions (or "

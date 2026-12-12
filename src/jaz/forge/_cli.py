@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from ._forge import DEFAULT_MAX_AGENT_TURNS, generate, improve
 from ._progress import ProgressDisplay
 from ._runner import run_checks
+from ._sandbox import DEFAULT_IMAGE, SandboxError, ensure_docker_sandbox
 from ._types import Constraints, ForgeResult, Iteration
 
 if TYPE_CHECKING:
@@ -32,6 +33,11 @@ _WARNING = (
     "note: generated code runs on this machine in a subprocess with a timeout; "
     "this is not a security sandbox."
 )
+
+#: What the command line does when neither ``--nosandbox`` nor ``--no-sandbox`` is given:
+#: run the smoke run and pytest in a Docker container. (The Python API's own default is
+#: ``"none"``, for backward compatibility.)
+DEFAULT_SANDBOX = "docker"
 
 
 #: Sent to a local OpenAI-compatible server that needs no key: the ``openai/`` route refuses to
@@ -200,12 +206,44 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="write the last candidate even if its checks failed",
     )
+    p.add_argument(
+        "--nosandbox",
+        "--no-sandbox",
+        dest="sandbox",
+        action="store_const",
+        const="none",
+        default=DEFAULT_SANDBOX,
+        help="do not use the Docker sandbox: run generated code on this machine in a "
+        "subprocess, as before (by default the smoke run and pytest run in a --network=none "
+        "container)",
+    )
+    p.add_argument(
+        "--sandbox-image",
+        metavar="IMAGE",
+        help=f"Docker image for the sandbox (default {DEFAULT_IMAGE}, built on first use; "
+        "a custom image needs python and pytest, and any packages the script uses)",
+    )
     p.add_argument("-q", "--quiet", action="store_true")
     p.add_argument(
         "--no-progress",
         action="store_true",
         help="do not show the live progress line (it is only drawn when stderr is a terminal)",
     )
+
+
+def _prepare_sandbox(args: argparse.Namespace) -> None:
+    """Print the sandbox note; with Docker, check it works *before* any model call."""
+    if args.sandbox != "docker":
+        print(_WARNING, file=sys.stderr)
+        return
+    try:
+        image = ensure_docker_sandbox(
+            args.sandbox_image, status=lambda msg: print(msg, file=sys.stderr)
+        )
+    except SandboxError as exc:
+        raise SystemExit(f"jaz-forge: {exc}") from exc
+    args.sandbox_image = image
+    print(f"sandbox: docker ({image}, network=none)", file=sys.stderr)
 
 
 def _constraints(args: argparse.Namespace) -> Constraints:
@@ -283,6 +321,8 @@ def _common_kwargs(
         "strict_lint": args.strict_lint,
         "typecheck": args.typecheck,
         "self_check": args.self_check,
+        "sandbox": args.sandbox,
+        "sandbox_image": args.sandbox_image,
         "on_iteration": _progress(args.quiet, display),
         "on_phase": display.update if display is not None else None,
     }
@@ -306,8 +346,8 @@ def _cmd_generate(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         raise SystemExit(
             f"jaz-forge generate: --tests-out {tests_target} is a directory; give a file path"
         )
+    _prepare_sandbox(args)
     llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout, args.api_key)
-    print(_WARNING, file=sys.stderr)
     display = ProgressDisplay(enabled=not (args.no_progress or args.quiet))
     display.start()
     try:
@@ -372,8 +412,8 @@ def _cmd_improve(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         raise SystemExit(
             f"jaz-forge improve: -o {out} is a directory; give the path of the output file"
         )
+    _prepare_sandbox(args)
     llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout, args.api_key)
-    print(_WARNING, file=sys.stderr)
     display = ProgressDisplay(enabled=not (args.no_progress or args.quiet))
     display.start()
     try:
@@ -400,7 +440,7 @@ def _cmd_check(args: argparse.Namespace, llm: BaseLLM | None) -> int:
     tests_path = (
         Path(args.tests) if args.tests else src.with_name(f"test_{src.stem}.py")
     )
-    print(_WARNING, file=sys.stderr)
+    _prepare_sandbox(args)
     report = run_checks(
         src.read_text(encoding="utf-8"),
         tests_path.read_text(encoding="utf-8"),
@@ -412,6 +452,8 @@ def _cmd_check(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         lint=not args.no_lint,
         strict_lint=args.strict_lint,
         typecheck=args.typecheck,
+        sandbox=args.sandbox,
+        sandbox_image=args.sandbox_image,
     )
     print(report)
     return 0 if report.passed else 1
@@ -421,7 +463,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jaz-forge",
         description="Generate, test and improve complete Python scripts with JAZ.",
-        epilog=_WARNING,
+        epilog="By default the smoke run and pytest run in a Docker container with no network "
+        "(--sandbox-image to change the image). With --nosandbox: " + _WARNING,
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

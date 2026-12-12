@@ -530,8 +530,9 @@ jaz-forge generate "..." -o tool.py --model openai/llama-3.1-8b-instruct \
     --api-base http://HOST:1234/v1 --mode direct --max-calls 30
 ```
 
-Generated code runs on your machine in a subprocess with a timeout — process isolation,
-not a security sandbox. Full guide: [docs/forge.md](docs/forge.md).
+`jaz-forge` runs the generated code's smoke run and tests in a network-less Docker container by
+default; `--nosandbox` runs them in a local subprocess instead (process isolation, not a
+security sandbox). Full guide: [docs/forge.md](docs/forge.md).
 
 ## Architecture
 
