@@ -242,6 +242,8 @@ def _progress(quiet: bool, display: ProgressDisplay | None = None):
 
 
 def _write(path: Path, source: str, *, backup: bool) -> None:
+    # Missing parent directories of ``-o``/``--tests-out`` are created, not an error.
+    path.parent.mkdir(parents=True, exist_ok=True)
     if backup and path.exists() and path.read_text(encoding="utf-8") != source:
         shutil.copy2(path, path.with_name(path.name + ".bak"))
     path.write_text(source, encoding="utf-8")
@@ -294,6 +296,15 @@ def _cmd_generate(args: argparse.Namespace, llm: BaseLLM | None) -> int:
     if not spec:
         raise SystemExit("jaz-forge generate: give a spec, or --spec-file")
     out = Path(args.output)
+    if out.is_dir():
+        raise SystemExit(
+            f"jaz-forge generate: -o {out} is a directory; give a file path"
+        )
+    tests_target = Path(args.tests_out) if args.tests_out else None
+    if tests_target is not None and tests_target.is_dir():
+        raise SystemExit(
+            f"jaz-forge generate: --tests-out {tests_target} is a directory; give a file path"
+        )
     llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout, args.api_key)
     print(_WARNING, file=sys.stderr)
     display = ProgressDisplay(enabled=not (args.no_progress or args.quiet))
@@ -355,6 +366,10 @@ def _cmd_improve(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         raise SystemExit(
             "jaz-forge improve: -o must keep the script's file name "
             "(the tests import it by module name); use another directory"
+        )
+    if out.is_dir():
+        raise SystemExit(
+            f"jaz-forge improve: -o {out} is a directory; give the path of the output file"
         )
     llm = llm or _build_llm(args.model, args.api_base, args.llm_timeout, args.api_key)
     print(_WARNING, file=sys.stderr)
