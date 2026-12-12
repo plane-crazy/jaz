@@ -45,6 +45,12 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   tests pass on Windows and Linux.
 - forge prompts: test-writing rules ask for negative, boundary and filter-exclusion
   fixtures that genuinely exercise the branch under test rather than passing trivially.
+- **Security check for generated scripts, on by default.** `run_checks` gains a `security`
+  check: ruff's bandit rules on the script only (`--select S --ignore S110,S112,S404,S603`), so
+  `shell=True`, `os.system`, `eval`/`exec`/`pickle`, hardcoded secrets, weak hashes, unsafe
+  temp paths and similar fail the round and are fed back for script repair.
+  `--no-security-check` / `security_check=False` turn it off. The script prompts and
+  `docs/spec-template.md` carry secure-coding rules.
 - **Docker sandbox for `jaz-forge`, on by default.** The smoke run and pytest (the only steps
   that execute generated code) run in a throwaway `--network=none`, read-only, capability-less
   container (`--memory=1g --cpus=2 --pids-limit=256`, workspace mounted `:ro`); `syntax`,

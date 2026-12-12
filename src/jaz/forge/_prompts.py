@@ -46,6 +46,19 @@ Rules for the script:
   how the forge will start the script and that it must exit 0. Use argparse for command-line
   arguments (the forge then runs it with `--help`), put the work in functions, and make
   `main(argv=None)` testable.
+
+Secure coding (the forge checks the script for these):
+- Never use `eval`, `exec`, `pickle.loads` on untrusted data, or unsafe `yaml.load`
+  (`yaml.safe_load` instead). Run programs with a list of arguments
+  (`subprocess.run([...], check=True)`), never `shell=True` or `os.system`.
+- Treat inputs and file paths as untrusted: validate them, and when writing or extracting
+  under a root directory resolve the path and confirm it stays inside
+  (`target = (root / name).resolve(); if not target.is_relative_to(root.resolve()): raise ...`).
+- Use parameterized SQL queries (`?` placeholders), `tempfile` for temporary files (never
+  hardcoded `/tmp/name`), `secrets` for tokens and keys, and SHA-256 or stronger for hashing.
+  Give network calls an explicit `timeout=` and keep TLS certificate verification on.
+- Never hardcode credentials, passwords or tokens, and never log secrets. Fail closed: on
+  invalid input, print a clear error and exit non-zero.
 """.strip()
 
 _TEST_RULES = """

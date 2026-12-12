@@ -103,6 +103,7 @@ class _Run:
         on_phase: Callable[[PhaseEvent], None] | None = None,
         sandbox: Literal["none", "docker"] = "none",
         sandbox_image: str | None = None,
+        security_check: bool = True,
     ) -> None:
         if max_iterations < 1:
             raise ValueError(f"max_iterations must be >= 1, got {max_iterations}")
@@ -135,6 +136,7 @@ class _Run:
         self.python = python
         self.sandbox = sandbox
         self.sandbox_image = sandbox_image
+        self.security_check = security_check
         self.self_check = self_check
         self.on_iteration = on_iteration
         self.on_phase = on_phase
@@ -207,6 +209,7 @@ class _Run:
             on_check=lambda name: self.phase(f"running checks ({name})"),
             sandbox=self.sandbox,
             sandbox_image=self.sandbox_image,
+            security_check=self.security_check,
         )
 
     def autofix(self, candidate: Candidate, *, fix_script: bool = True) -> Candidate:
@@ -649,6 +652,8 @@ _COMMON_DOC = """
             :class:`jaz.forge.SandboxError` is raised if it is missing or stopped.
         sandbox_image: Image for ``sandbox="docker"`` (default ``jaz-forge-sandbox:py312``,
             built on first use).
+        security_check: Run the ``security`` check (ruff's ``S``/bandit rules) on the script,
+            on by default; findings fail the round and are fed back for repair.
 """
 
 
@@ -674,6 +679,7 @@ def generate(
     on_phase: Callable[[PhaseEvent], None] | None = None,
     sandbox: Literal["none", "docker"] = "none",
     sandbox_image: str | None = None,
+    security_check: bool = True,
 ) -> ForgeResult:
     """Generate a script and its pytest tests from ``spec``, then repair until green.
 
@@ -709,6 +715,7 @@ def generate(
         on_phase=on_phase,
         sandbox=sandbox,
         sandbox_image=sandbox_image,
+        security_check=security_check,
     )
     history: list[Iteration] = []
 
@@ -788,6 +795,7 @@ def improve(
     on_phase: Callable[[PhaseEvent], None] | None = None,
     sandbox: Literal["none", "docker"] = "none",
     sandbox_image: str | None = None,
+    security_check: bool = True,
 ) -> ForgeResult:
     """Improve an existing script toward ``goal`` while its tests stay green.
 
@@ -823,6 +831,7 @@ def improve(
         on_phase=on_phase,
         sandbox=sandbox,
         sandbox_image=sandbox_image,
+        security_check=security_check,
     )
     locked_name = tests_name or f"test_{module}.py"
     extra_name = f"test_{module}_extra.py"

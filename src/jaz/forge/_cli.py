@@ -223,6 +223,11 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         help=f"Docker image for the sandbox (default {DEFAULT_IMAGE}, built on first use; "
         "a custom image needs python and pytest, and any packages the script uses)",
     )
+    p.add_argument(
+        "--no-security-check",
+        action="store_true",
+        help="skip the security check (ruff's S / bandit rules on the script; on by default)",
+    )
     p.add_argument("-q", "--quiet", action="store_true")
     p.add_argument(
         "--no-progress",
@@ -323,6 +328,7 @@ def _common_kwargs(
         "self_check": args.self_check,
         "sandbox": args.sandbox,
         "sandbox_image": args.sandbox_image,
+        "security_check": not args.no_security_check,
         "on_iteration": _progress(args.quiet, display),
         "on_phase": display.update if display is not None else None,
     }
@@ -454,6 +460,7 @@ def _cmd_check(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         typecheck=args.typecheck,
         sandbox=args.sandbox,
         sandbox_image=args.sandbox_image,
+        security_check=not args.no_security_check,
     )
     print(report)
     return 0 if report.passed else 1

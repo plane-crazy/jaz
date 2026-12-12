@@ -532,7 +532,7 @@ jaz-forge generate "..." -o tool.py --model openai/llama-3.1-8b-instruct \
 
 `jaz-forge` runs the generated code's smoke run and tests in a network-less Docker container by
 default; `--nosandbox` runs them in a local subprocess instead (process isolation, not a
-security sandbox). Full guide: [docs/forge.md](docs/forge.md).
+security sandbox). By default the generated script is also checked for insecure patterns with ruff's bandit rules (the `security` check; `--no-security-check` turns it off). Full guide: [docs/forge.md](docs/forge.md).
 
 ## Architecture
 

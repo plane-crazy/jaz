@@ -149,6 +149,15 @@ def _run(
 # Ruff rules that mean the code is broken, not merely untidy: syntax errors (E9), invalid
 # comparisons/assertions (F63), syntax-type pyflakes (F7) and undefined names (F82).
 _LINT_ERRORS = "E9,F63,F7,F82"
+# Security rules not enforced: try/except/pass and try/except/continue (S110, S112) are
+# ordinary error handling in CLI tools, and importing (S404) or calling (S603) subprocess
+# with a list of arguments is normal. S602 (shell=True), S605 (os.system) stay enforced.
+_SECURITY_IGNORE = "S110,S112,S404,S603"
+_SECURITY_ADVICE = (
+    "\nFix every finding above in the script: see the secure-coding rules "
+    "(no shell=True / os.system, no eval/exec/pickle/unsafe yaml, no hardcoded secrets, "
+    "safe temp files and paths, strong hashes)."
+)
 _ARG_LIBS = {"argparse", "optparse", "click", "typer", "fire", "docopt"}
 
 
@@ -363,6 +372,7 @@ def run_checks(
     on_check: Callable[[str], None] | None = None,
     sandbox: Literal["none", "docker"] = "none",
     sandbox_image: str | None = None,
+    security_check: bool = True,
 ) -> RunReport:
     """Write the script and tests to a fresh directory and run every check on them.
 
@@ -407,6 +417,9 @@ def run_checks(
             :class:`jaz.forge.SandboxError` if Docker is missing or stopped.
         sandbox_image: The Docker image for ``sandbox="docker"`` (default
             ``jaz-forge-sandbox:py312``, built on first use). Needs ``python`` and ``pytest``.
+        security_check: Run the ``security`` check on the script (ruff's ``S`` rules, bandit);
+            on by default. It reads the source, so it runs on the host. See
+            ``_SECURITY_IGNORE`` for the rules that are left out.
 
     Returns:
         A :class:`RunReport`; ``report.passed`` is true iff nothing failed.
@@ -447,7 +460,7 @@ def run_checks(
             on_check(check)
 
     announce("syntax")
-    later = ["smoke", "pytest", "ruff", "mypy"]
+    later = ["smoke", "pytest", "ruff", "security", "mypy"]
     if syntax_errors:
         report.checks.extend(
             CheckResult(
@@ -597,6 +610,47 @@ def run_checks(
             why = "disabled" if not lint else "ruff is not installed"
             report.checks.append(
                 CheckResult(name="ruff", passed=True, skipped=True, output=why)
+            )
+
+        # Security: ruff's bandit rules on the script only. Tests are excluded: `assert`
+        # and fixture strings trip several rules. Reads the source, runs on the host.
+        sec = _tool_command("ruff", python) if security_check else None
+        if sec:
+            announce("security")
+            found = _run(
+                [
+                    *sec,
+                    "check",
+                    "--isolated",
+                    "--no-cache",
+                    "--select",
+                    "S",
+                    "--ignore",
+                    _SECURITY_IGNORE,
+                    "--output-format",
+                    "concise",
+                    script_name,
+                ],
+                cwd=wd,
+                timeout=timeout,
+                env=run_env,
+                name="security",
+            )
+            if (
+                not found.passed
+                and found.returncode not in (1, None)
+                and not found.timed_out
+            ):
+                found.output += (
+                    "\n[security: ruff itself failed; the script was not checked]"
+                )
+            elif not found.passed:
+                found.output = found.output.rstrip() + _SECURITY_ADVICE
+            report.checks.append(found)
+        else:
+            why = "disabled" if not security_check else "ruff is not installed"
+            report.checks.append(
+                CheckResult(name="security", passed=True, skipped=True, output=why)
             )
 
         mypy = _tool_command("mypy", python) if typecheck else None

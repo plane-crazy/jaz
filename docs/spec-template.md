@@ -38,6 +38,14 @@ its schema. Exit codes, e.g. `0` success, `1` runtime error, `2` usage error.*
 *Python version (e.g. 3.11+). Standard library only, or the allowed third-party packages.
 Any files, environment variables or platforms it needs.*
 
+## Security
+
+*Which inputs are untrusted (command-line arguments, files, network data) and how they are
+validated. Anything the script must never do, such as run a shell, write outside a given
+directory, or log secrets. Defaults apply unless you say otherwise: no `eval`/`exec`/`pickle`,
+list-form `subprocess` without `shell=True`, parameterized SQL, `tempfile` for temporary
+files, `secrets` for tokens, SHA-256+ hashes, timeouts and TLS verification on network calls.*
+
 ## Edge Cases
 
 *Empty input, very large input, Unicode, duplicates, missing or unreadable files, and so on.*

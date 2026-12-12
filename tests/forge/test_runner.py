@@ -268,7 +268,8 @@ def test_secrets_are_scrubbed_from_the_child_environment():
     assert not {"OPENAI_API_KEY", "GH_TOKEN", "MY_SECRET"} & set(env)
     script = (
         'import os\n\nif __name__ == "__main__":\n'
-        '    assert "FORGE_TEST_API_KEY" not in os.environ\n'
+        '    if "FORGE_TEST_API_KEY" in os.environ:\n'
+        "        raise SystemExit(1)\n"
     )
     tests = "def test_ok() -> None:\n    assert True\n"
     os.environ["FORGE_TEST_API_KEY"] = "sk-test"

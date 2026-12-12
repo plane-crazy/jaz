@@ -105,6 +105,7 @@ Each round writes the script and its tests to a fresh temp directory and runs th
 | `pytest` | every test passes | |
 | `ruff` | no *real errors* | advisory otherwise, see below |
 | `mypy` | (opt-in, `--typecheck`) | |
+| `security` | the script has no ruff `S` (bandit) findings, see below | script only; on by default, `--no-security-check` skips it; needs ruff |
 
 ### The smoke run, and why it is not just `python script.py`
 
@@ -159,6 +160,24 @@ characters (head and tail kept, `[... truncated N characters ...]` in between, t
 `short test summary info` block always kept) so a failure cannot overflow a small model's
 context. The test-writing prompts also ask for `tmp_path` and `pathlib` paths so tests pass on
 Windows and Linux.
+
+### Security check
+
+By default the **script** (never the test files, where `assert` and fixture strings would trip
+the rules) is checked with ruff's bandit rules: `ruff check --select S --ignore
+S110,S112,S404,S603`. A finding fails the round and goes back to the model in the report, which
+repairs the script (the tests are not rewritten for a security-only failure). The ignored
+rules are `S110`/`S112` (`try: ... except: pass/continue`, ordinary error handling in CLIs) and
+`S404`/`S603` (importing and calling `subprocess` with a list of arguments). Still enforced are,
+among others, `shell=True` (`S602`), `os.system` (`S605`), partial executable paths (`S607`),
+`eval`/`exec`/`pickle`/unsafe `yaml.load` (`S307`, `S301`, `S506`), SQL built by string
+formatting (`S608`), hardcoded passwords and secrets (`S105`-`S107`), weak hashes and random
+(`S324`, `S311`), hardcoded temp paths (`S108`), disabled TLS verification (`S501`), unsafe
+XML (`S314`-`S320`), `tarfile.extractall` (`S202`), binding `0.0.0.0` (`S104`) and `assert` in
+a script (`S101`). The script prompts carry matching secure-coding rules.
+
+`--no-security-check` (or `security_check=False`) turns it off; without ruff installed it is
+skipped.
 
 ### Best-so-far
 
@@ -316,7 +335,7 @@ jaz-forge check wordfreq.py --tests test_wordfreq.py
 
 Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS`, `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
 (repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations`, `--max-turns` (agent mode, default 6),
-`--max-cost`, `--max-calls`, `--timeout`, `--nosandbox` / `--no-sandbox`, `--sandbox-image IMAGE`, `--no-run`, `--no-lint`, `--strict-lint`, `--typecheck`,
+`--max-cost`, `--max-calls`, `--timeout`, `--nosandbox` / `--no-sandbox`, `--sandbox-image IMAGE`, `--no-run`, `--no-lint`, `--no-security-check`, `--strict-lint`, `--typecheck`,
 `--self-check`, `--spec-file FILE`, `--tests-out PATH`, `--write-failed` (by default nothing
 is written unless every check passed), `--goal-file FILE` (read the `improve` goal from a
 text/Markdown file; cannot be combined with `--goal`), `--api-base URL` (local OpenAI-compatible server) and
