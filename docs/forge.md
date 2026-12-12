@@ -233,9 +233,14 @@ Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS`, `--api-key 
 (repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations`, `--max-turns` (agent mode, default 6),
 `--max-cost`, `--max-calls`, `--timeout`, `--no-run`, `--no-lint`, `--strict-lint`, `--typecheck`,
 `--self-check`, `--spec-file FILE`, `--tests-out PATH`, `--write-failed` (by default nothing
-is written unless every check passed), `--api-base URL` (local OpenAI-compatible server) and
+is written unless every check passed), `--goal-file FILE` (read the `improve` goal from a
+text/Markdown file; cannot be combined with `--goal`), `--api-base URL` (local OpenAI-compatible server) and
 `--model copilot:<id>` (GitHub Copilot backend; needs the `copilot` extra). The exit code is
 0 when everything passed, 1 otherwise.
+
+Starting a new script? `docs/spec-template.md` is a reusable spec template (purpose, CLI
+interface, behavior, output and exit codes, dependencies, edge cases, required tests); fill
+it in and pass it with `jaz-forge generate --spec-file docs/spec-template.md`.
 
 ## Local servers: API keys and strict chat templates
 

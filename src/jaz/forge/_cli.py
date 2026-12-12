@@ -1,7 +1,7 @@
 """``jaz-forge``: generate, improve or check a Python script from the command line.
 
     jaz-forge generate "spec text" -o script.py [--tests-out test_script.py]
-    jaz-forge improve script.py [--tests test_script.py] [--goal "..."]
+    jaz-forge improve script.py [--tests test_script.py] [--goal "..." | --goal-file goal.md]
     jaz-forge check script.py --tests test_script.py
 
 The model comes from ``--model`` or ``$JAZ_FORGE_MODEL``: a LiteLLM route such as
@@ -315,7 +315,37 @@ def _cmd_generate(args: argparse.Namespace, llm: BaseLLM | None) -> int:
     return 0 if result.passed else 1
 
 
+DEFAULT_GOAL = (
+    "Refactor for clarity, robustness and maintainability without changing behavior."
+)
+
+
+def _resolve_goal(args: argparse.Namespace) -> str:
+    """The improvement goal: ``--goal-file`` text, else ``--goal``, else the default.
+
+    ``--goal`` and ``--goal-file`` together, or an empty ``--goal-file``, is an error.
+    """
+    if args.goal is not None and args.goal_file:
+        raise SystemExit(
+            "jaz-forge improve: give either --goal or --goal-file, not both"
+        )
+    if args.goal_file:
+        try:
+            text = Path(args.goal_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise SystemExit(
+                f"jaz-forge improve: cannot read --goal-file {args.goal_file}: {exc}"
+            ) from exc
+        if not text.strip():
+            raise SystemExit(
+                f"jaz-forge improve: --goal-file {args.goal_file} is empty"
+            )
+        return text
+    return args.goal if args.goal is not None else DEFAULT_GOAL
+
+
 def _cmd_improve(args: argparse.Namespace, llm: BaseLLM | None) -> int:
+    goal = _resolve_goal(args)
     src = Path(args.script)
     script = src.read_text(encoding="utf-8")
     tests_path = Path(args.tests) if args.tests else None
@@ -334,7 +364,7 @@ def _cmd_improve(args: argparse.Namespace, llm: BaseLLM | None) -> int:
         result = improve(
             script,
             tests,
-            goal=args.goal,
+            goal=goal,
             script_name=src.name,
             tests_name=tests_path.name if tests_path else None,
             **_common_kwargs(args, llm, display),
@@ -404,9 +434,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     i.add_argument(
         "--goal",
-        default="Refactor for clarity, robustness and maintainability "
-        "without changing behavior.",
-        help="what to improve or add",
+        default=None,
+        help="what to improve or add (default: refactor for clarity, robustness and "
+        "maintainability without changing behavior)",
+    )
+    i.add_argument(
+        "--goal-file",
+        metavar="FILE",
+        help="read the goal from a text/Markdown file instead of --goal",
     )
     i.add_argument(
         "-o", "--output", help="where to write (default: in place, with .bak backups)"

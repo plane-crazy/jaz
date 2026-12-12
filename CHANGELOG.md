@@ -542,3 +542,8 @@ LICENSE file that has always shipped.
 - Invalid ATIF trace shapes raise `ValueError` rather than failing obscurely.
 - `FatalError` stays fatal inside eval harnesses.
 - Removed a bogus `service_tier=batch` pricing discount from cost accounting.
+- `jaz-forge improve --goal-file FILE`: read the improvement goal from a text/Markdown file,
+  mirroring `generate --spec-file`. Giving both `--goal` and `--goal-file`, or an empty or
+  unreadable `--goal-file`, is an error.
+- `docs/spec-template.md`: a reusable spec template for new scripts (purpose, CLI, behavior,
+  output and exit codes, dependencies, edge cases, required tests).
