@@ -38,6 +38,7 @@ _WARNING = (
 
 #: Defaults of the command line (Brock's usual settings for slow local models).
 DEFAULT_MAX_CALLS = 30
+DEFAULT_MAX_ITERATIONS = 10
 DEFAULT_LLM_TIMEOUT = 900.0
 #: Longest reply the model may write in one request (``--max-tokens``); ``0`` = provider default.
 DEFAULT_MAX_TOKENS = 10_000
@@ -338,7 +339,14 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         help="timeout of each LLM request, in seconds (default 900; 0 = the provider's own "
         "default). Useful with slow local models",
     )
-    p.add_argument("--max-iterations", type=int, default=10)
+    p.add_argument(
+        "--max-iterations",
+        type=int,
+        default=DEFAULT_MAX_ITERATIONS,
+        help="generate/repair rounds per stage (default 10). Each round makes at least one "
+        "LLM call, and in agent mode up to --repl-iterations calls per step, so this is "
+        "only reachable if --max-calls is large enough",
+    )
     p.add_argument(
         "--max-turns",
         "--repl-iterations",
@@ -359,7 +367,10 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         "--max-calls",
         type=int,
         default=DEFAULT_MAX_CALLS,
-        help="LLM-call budget for the run (default 30; 0 = unlimited)",
+        help="LLM-call budget (default 30; 0 = unlimited), counted PER STAGE in a pipeline "
+        "(every stage gets its own). Every agent REPL turn and every review is one call; "
+        "to be sure it cannot end the run first use about --max-iterations x 2 x "
+        "--repl-iterations plus the --review count",
     )
     p.add_argument("--timeout", type=float, default=60.0, help="seconds per subprocess")
     p.add_argument(
@@ -901,9 +912,49 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def budget_warnings(args: argparse.Namespace) -> list[str]:
+    """Warnings for limits that contradict each other (agent mode; empty when consistent).
+
+    `--max-calls` is a budget per stage and every REPL turn of an agent step is one call, so a
+    high `--max-iterations` is unreachable on a small call budget: the run would stop on the
+    budget long before the iteration limit.
+    """
+    if getattr(args, "mode", "auto") == "direct":
+        return []
+    calls = getattr(args, "max_calls", 0)
+    iterations = getattr(args, "max_iterations", 0)
+    turns = getattr(args, "max_turns", 0)
+    if not calls or not iterations:
+        return []
+    out = []
+    if calls < iterations:
+        out.append(
+            f"--max-iterations {iterations} cannot be reached: --max-calls {calls} allows "
+            f"at most {calls} LLM calls per stage and an iteration needs at least one "
+            "(usually two or more); the stage will stop on the call budget. Raise "
+            "--max-calls or lower --max-iterations."
+        )
+    elif turns and iterations > DEFAULT_MAX_ITERATIONS:
+        review = getattr(args, "review", None)
+        reviews = review if isinstance(review, int) and review > 0 else 0
+        worst = iterations * 2 * turns + reviews
+        if calls < worst:
+            out.append(
+                f"--max-calls {calls} can run out before --max-iterations {iterations}: "
+                f"a stuck agent step uses up to --repl-iterations {turns} calls and an "
+                f"iteration can have two steps (script and tests), so {iterations} "
+                f"iterations can need up to {worst} calls (--max-calls is counted per stage). "
+                f"Use --max-calls {worst}, or accept that the budget may end the run first."
+            )
+    return out
+
+
 def main(argv: Sequence[str] | None = None, *, llm: BaseLLM | None = None) -> int:
     """Entry point. ``llm`` overrides ``--model`` (used by tests to pass a mock)."""
     args = build_parser().parse_args(
         None if argv is None else _split_review_count(list(argv))
     )
+    if getattr(args, "func", None) is not None and hasattr(args, "max_calls"):
+        for text in budget_warnings(args):
+            print(f"warning: {text}", file=sys.stderr)
     return args.func(args, llm)

@@ -35,6 +35,27 @@ _BUILTIN = re.compile(
 )
 
 
+#: Text that means the model gave up (or declined) instead of returning a file.
+_GIVE_UP = re.compile(
+    r"unable to|not implemented|cannot (?:produce|provide|comply|complete|implement|write)|"
+    r"can(?:'|\u2019)?t (?:produce|provide|comply|help|complete|implement|write)|"
+    r"too (?:large|big|long|complex)|within (?:the )?(?:given|current|available) |"
+    r"impossible|not feasible|\bsorry\b|\bapolog",
+    re.IGNORECASE,
+)
+_SYNTAX = re.compile(r"SyntaxError|IndentationError|TabError")
+_TRIPLE = re.compile(
+    r"unterminated triple-quoted|unterminated string literal", re.IGNORECASE
+)
+
+
+def is_give_up(text: str) -> bool:
+    """Whether ``text`` (an exception message or a failed turn) is the model declining or
+    giving up on the step rather than a real error ("Unable to produce ...", "Not
+    implemented", "Sorry, I can't ...")."""
+    return _GIVE_UP.search(text) is not None
+
+
 def hint_for(error: str) -> str | None:
     """A corrective instruction for ``error`` (text of an exception), or ``None``."""
     if _IMPORT.search(error):
@@ -43,6 +64,18 @@ def hint_for(error: str) -> str | None:
         return _prompts.COACH_BUILTIN
     if "No return value" in error or "IterationLimitExhausted" in error:
         return _prompts.COACH_NO_RETURN
+    if _SYNTAX.search(error):
+        # The reply itself is executed as Python, so prose, an apology or a markdown fence
+        # in front of the code is a SyntaxError: say which of those it was.
+        if "```" in error:
+            return _prompts.COACH_SYNTAX_FENCE
+        if is_give_up(error):
+            return _prompts.COACH_SYNTAX_PROSE
+        if _TRIPLE.search(error):
+            return _prompts.COACH_SYNTAX_TRIPLE
+        return _prompts.COACH_SYNTAX
+    if is_give_up(error):
+        return _prompts.COACH_GIVE_UP
     return None
 
 

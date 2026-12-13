@@ -7,6 +7,22 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 
 ### Added
 
+- **jaz-forge agent mode hardening** (from a failed gpt-oss-20b run: refusals, a 20-iteration
+  S103 loop, wasted REPL turns, an opaque budget error):
+  - Repairs and improvements edit the file already bound in the REPL (`script` / `tests`) with
+    `str.replace` instead of retyping it; prompts forbid fences, prose, apologies and doubled
+    backslashes. New coach messages for fences, apologies, unclosed `'''` and give-up `raise`s;
+    a step that gives up is retried once with a nudge; stub replies are rejected.
+  - `os.chmod` masks with group-execute/others-write bits are narrowed (`0o755` to `0o744`)
+    before the security check; security findings carry a concrete fix; a repair whose only
+    failure is a security finding gets a targeted note, escalated after three identical
+    failures. Secure-coding rules mention chmod.
+  - Budgets: the error now reads `stage LLM-call budget of N used up: X calls were used before
+    this step ...`; `ForgeResult` gains `calls_used`, `calls_budget`, `calls_wasted` and the
+    summary an `LLM calls:` line; a `hint:` explains that `--max-calls` is per stage; `jaz-forge`
+    warns when `--max-calls` cannot cover `--max-iterations x 2 x --repl-iterations`. Help texts
+    for `--max-calls` and `--max-iterations` say so.
+
 - `jaz-forge --review-model MODEL`, `--review-api-base URL` and
   `--review-reasoning-effort {low,medium,high,off}` (`generate`, `improve`, `pipeline`; API
   `review_llm=` and `review_model_label=`): run the `--review` spec audit on another model or

@@ -73,10 +73,44 @@ When a small model does it anyway, forge coaches it instead of letting it spiral
 - A step that dies anyway tells the next attempt why (`previous_attempt_problem`).
 - `SyntaxWarning`s that model-written REPL code triggers are captured into
   `result.repl_warnings` instead of printed on your terminal.
-- The per-step turn cap defaults to **6** (was 15): a step that goes right takes 1-2 turns, and
-  on a slow local model each wasted turn is minutes.
+- The per-step turn cap defaults to **10**: a step that goes right takes 1-3 turns, and on a slow
+  local model each wasted turn is minutes (see `--repl-iterations`).
 - When a round fails inside the agent, `jaz-forge` prints
   `hint: the model struggled with the agent REPL; try --mode direct, ...`.
+
+### Editing in place, give-ups and call budgets (agent mode)
+
+Steps that change an existing file (`repair_script`, `improve_script`, `repair_tests`,
+`fix_characterization`, and `improve_tests` when there are previous tests) are told that the
+current file is **already a REPL variable** (`script`, `tests` or `extra_tests`) and to change it
+with `new = script.replace(old, new, 1)` + `assert new != script` + `return new` instead of
+retyping the whole file. A small local model that is asked to re-type a 20 KB script on every
+repair tends to copy the line the report complained about unchanged, mangle a quote, or give up
+("It's huge ... we cannot write all here"); an edit is a few dozen tokens. Writing a new file
+still uses the whole-file answer. Both variants say: send only code (no markdown fence, no
+sentence before or after, nothing after the `return`), never apologise, refuse or `raise`, and
+write backslashes as they should appear on disk (`\n`, not `\\n`).
+
+When it goes wrong anyway:
+
+- The REPL runs the reply as Python, so a fence or an apology is a `SyntaxError`. The coach
+  appends a specific instruction (fence / prose or apology / unclosed `'''` / other syntax error).
+- A `raise` that says "Unable to produce ...", "Not implemented", "too large" and the like is a
+  give-up. The forge retries the step **once** with `previous_attempt_problem` pointing at the
+  bound variable (if at least 3 calls are left), and adds a `hint:`.
+- A script step that returns a stub (under 30% of a script of 1500+ characters) or an apology
+  is rejected as a failed iteration instead of replacing the script.
+- `note_failure` words the next attempt's problem as "this step is an edit, not a rewrite".
+
+**Call budgets.** `--max-calls` is the budget of **one stage** (each pipeline stage gets its
+own), and every REPL turn of an agent step and every review is one call. A stuck agent step can
+use `--repl-iterations` calls and an iteration can have two steps (script and tests), so
+`--max-iterations N` needs up to `N x 2 x --repl-iterations + <review passes>` calls to be
+reachable; the CLI warns on stderr when `--max-calls` is below `--max-iterations` or, for
+`--max-iterations` above 10, below that bound. When a stage runs out the error reads
+`stage LLM-call budget of 200 used up: 193 calls were used before this step, the 7 left for it ran
+out (--max-calls is counted per stage)`, the summary shows `LLM calls: 200 of 200 used; 83 of
+them in agent steps that ended without a result`, and a `hint:` explains the arithmetic.
 
 ### How direct mode extracts the file
 
@@ -179,6 +213,15 @@ formatting (`S608`), hardcoded passwords and secrets (`S105`-`S107`), weak hashe
 (`S324`, `S311`), hardcoded temp paths (`S108`), disabled TLS verification (`S501`), unsafe
 XML (`S314`-`S320`), `tarfile.extractall` (`S202`), binding `0.0.0.0` (`S104`) and `assert` in
 a script (`S101`). The script prompts carry matching secure-coding rules.
+
+The generated script's `os.chmod`/`Path.chmod` **literal masks** are narrowed before the check
+(`0o755` becomes `0o744`: the group/other write and execute bits are cleared, so the owner keeps
+the executable bit): ruff's `S103` rejects any mask with group-execute or others-write, and a
+local model re-typed `os.chmod(path, 0o755)` unchanged for 20 repairs in a row. The change only
+ever makes a mask stricter and is noted as a `hint:`. The security report now names a fix for
+the common rules (`S103`, `S108`, `S324`, ...), and a repair whose only failing check is
+security gets a note naming the flagged source line, saying to change nothing else, and, if the
+same finding survived three attempts, to make exactly that edit.
 
 `--no-security-check` (or `security_check=False`) turns it off; without ruff installed it is
 skipped.

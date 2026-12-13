@@ -11,21 +11,79 @@ hits errors, then often gives up with ``raise`` — which ends the invoke with n
 forge runs every check itself after the step, so the model must just return the text.
 """
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+
 AGENT_RULES = """
 How to answer (the REPL is a restricted sandbox, not a Python workshop):
 - Do NOT `import` anything. Do NOT call `compile`, `exec`, `eval`, `open` or `subprocess`:
   none of them exist in the REPL. Do NOT try to run, test or validate the code there; the
   forge runs and tests your file itself right after you return.
-- Do NOT `raise`. If you are unsure, return your best attempt; the forge will report any
-  failure back to you.
+- Do NOT `raise`, apologise or refuse. This is an ordinary code-writing task and you can do
+  it. If you are unsure, return your best attempt; the forge will report any failure back
+  to you.
 - Answer on your FIRST turn: put the file in one raw triple-quoted string and return it:
       # plan: one short line
       source = r'''...the whole file...'''
       return source
   Use a raw string (r'''...''') so backslashes such as \\w or \\n in the code stay exactly as
-  written. If the file itself contains ''' use r\"\"\"...\"\"\" instead.
+  written: write the file's text as it should appear on disk (a newline escape in the file is
+  one backslash and an n; never double it). If the file itself contains ''' use
+  r\"\"\"...\"\"\" instead.
+- Your reply is run as Python code: send ONLY code. No ``` fences, no sentence before or
+  after, and nothing after `return source` (no extra ''').
 - Return the file's text as a plain `str`: no markdown fences, no explanation.
 """.strip()
+
+#: The variant for a step whose current file is already bound in the REPL (`script`, `tests`
+#: or `extra_tests`): edit it in place instead of retyping 20 KB. `{var}` is filled in.
+AGENT_EDIT_RULES = """
+How to answer (the REPL is a restricted sandbox, not a Python workshop):
+- `{var}` is ALREADY a variable in the REPL: it holds the current file as a `str`. Do NOT
+  retype the whole file. Change it with small edits and return the edited text:
+      # plan: one short line
+      new = {var}.replace(r'''exact old text''', r'''new text''', 1)
+      assert new != {var}, "the old text did not match"
+      return new
+  Several changes: keep editing (`new2 = new.replace(...)`, each followed by its own
+  `assert`), then `return` the last one. The old text must match the file character for
+  character: copy a short, unique piece (one line, or a function's `def` line plus the
+  lines you change). If an `assert` fails, fix the old text and try again; the file is
+  unchanged.
+- Fixing a finding in `report` usually takes a one-line edit. Change only what the report or
+  the task requires and keep everything else exactly as it is.
+- Only when most of the file really has to change may you return a complete file:
+  `source = r'''...'''` then `return source`.
+- Inside r'''...''' write text exactly as it should appear in the file: a newline escape is
+  one backslash and an n, never two. If a piece of text contains ''' use r\"\"\"...\"\"\".
+- Do NOT `import` anything. Do NOT call `compile`, `exec`, `eval`, `open` or `subprocess`:
+  none of them exist in the REPL. Do NOT try to run or test the code there; the forge runs
+  and tests your file itself right after you return.
+- Do NOT `raise`, apologise or refuse, and do not say the file is too large: you are not
+  retyping it. If unsure, make the smallest edit you are confident in and return it.
+- Your reply is run as Python code: send ONLY code. No ``` fences, no sentence before or
+  after, and nothing after the `return` line.
+""".strip()
+
+#: Which input holds the file a step is about to change, per task kind.
+EDITABLE_INPUT = {
+    "repair_script": "script",
+    "improve_script": "script",
+    "repair_tests": "tests",
+    "fix_characterization": "tests",
+    "improve_tests": "extra_tests",
+}
+
+
+def agent_rules(kind: str, inputs: Mapping[str, object]) -> str:
+    """The REPL rules for a step: edit-in-place when the file it changes is already bound."""
+    var = EDITABLE_INPUT.get(kind)
+    value = inputs.get(var) if var else None
+    if var and isinstance(value, str) and value.strip():
+        return AGENT_EDIT_RULES.replace("{var}", var)
+    return AGENT_RULES
+
 
 DIRECT_RULES = """
 Reply with the complete file in exactly ONE fenced block:
@@ -57,6 +115,9 @@ Secure coding (the forge checks the script for these):
 - Use parameterized SQL queries (`?` placeholders), `tempfile` for temporary files (never
   hardcoded `/tmp/name`), `secrets` for tokens and keys, and SHA-256 or stronger for hashing.
   Give network calls an explicit `timeout=` and keep TLS certificate verification on.
+- Do not call `os.chmod` (or `Path.chmod`) unless `spec` asks for it. When a file really must
+  be executable use `0o700` (or `0o744`); never `0o755`, `0o775` or `0o777`: the security
+  check rejects any mask that gives the group execute or others write permission.
 - Never hardcode credentials, passwords or tokens, and never log secrets. Fail closed: on
   invalid input, print a clear error and exit non-zero.
 """.strip()
@@ -177,11 +238,43 @@ COACH_BUILTIN = (
 )
 COACH_RAISE = (
     "forge: do not `raise`: that throws your work away. Return your best attempt as a `str` "
-    "(`return source`) and the forge will report any failure back to you."
+    "(`return source`, or `return new` after editing the file already bound as `script` / "
+    "`tests` with `.replace(...)`) and the forge will report any failure back to you."
 )
 COACH_NO_RETURN = (
     "forge: you must end a turn with `return <the file text as a str>`; printing does not "
-    "return it. Put the whole file in `source = r'''...'''` and `return source`."
+    "return it. Edit the file already bound as `script` (or `tests`): `new = script.replace("
+    "old, new, 1)`, `return new`; or put a whole file in `source = r'''...'''` and "
+    "`return source`."
+)
+
+COACH_SYNTAX_FENCE = (
+    "forge: your reply is run as Python code, so a markdown fence (```) is a SyntaxError. "
+    "Send ONLY code, starting with `# plan:` or `new = script.replace(...)` / "
+    "`source = r'''`, with no ``` line and no sentence around it."
+)
+COACH_SYNTAX_PROSE = (
+    "forge: your reply is run as Python code, so a sentence of prose (or an apology) is a "
+    "SyntaxError. Do not refuse or explain: this is a normal code edit. Send ONLY code, e.g. "
+    "`new = script.replace(r'''old line''', r'''new line''', 1)`, an `assert new != script`, "
+    "and `return new`."
+)
+COACH_SYNTAX_TRIPLE = (
+    "forge: the triple-quoted string is not closed correctly (usually an extra `'''` after "
+    "`return` or a stray `'` in a sentence before the code). Close `r'''...'''` exactly once, "
+    "put `return source` on its own line after it, and write nothing after that line."
+)
+COACH_SYNTAX = (
+    "forge: your reply is run as Python code and it has a syntax error. Send ONLY valid "
+    "code: a short `script.replace(...)` edit followed by `return new` (or "
+    "`source = r'''...'''` and `return source`)."
+)
+COACH_GIVE_UP = (
+    "forge: do not give up and do not raise: the file is NOT too large to change, because "
+    "you do not have to retype it. The current file is already in the REPL variable "
+    "(`script` or `tests`): make one small `.replace(old, new, 1)` edit for the first thing "
+    "the report asks for, `assert new != script`, and `return new`. The forge re-runs the "
+    "checks and tells you what is left."
 )
 
 REVIEW_SYSTEM = (

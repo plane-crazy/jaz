@@ -48,7 +48,7 @@ from ..exceptions import (
 )
 from ..hooks import BudgetPool, IterationLimit, ReturnType
 from . import _prompts
-from ._coach import ReplCoach, hint_for, quiet_repl_warnings
+from ._coach import ReplCoach, hint_for, is_give_up, quiet_repl_warnings
 from ._direct import (
     Meter,
     NoCodeError,
@@ -63,7 +63,8 @@ from ._direct import (
     truncation_message,
     with_refusal_clarification,
 )
-from ._runner import autofix_sources, run_checks
+from ._fixes import narrow_chmod_masks
+from ._runner import SECURITY_FIXES, autofix_sources, run_checks
 from ._sandbox import ensure_docker_sandbox
 from ._types import (
     Candidate,
@@ -84,6 +85,19 @@ Mode = Literal["auto", "agent", "direct"]
 #: Default per-step agent turn cap. A step that goes right takes 1-2 turns (the model returns
 #: the file at once); on a slow local model each wasted turn costs minutes, so 6 is generous.
 DEFAULT_MAX_AGENT_TURNS = 10
+
+#: Fewest LLM calls that must be left for the forge to retry a step that gave up: a step that
+#: goes right takes 1-3 turns, so a retry with fewer left would just be cut off.
+MIN_STEP_CALLS = 3
+
+#: A script step whose reply is shorter than this share of a script of at least
+#: _STUB_MIN_OLD characters is a stub or a refusal, not the file.
+_STUB_MIN_OLD = 1500
+_STUB_RATIO = 0.3
+
+#: The same security finding on this many attempts in a row triggers the "make exactly this
+#: edit" note.
+_STALL_ATTEMPTS = 3
 
 #: Default LLM-call budget for a whole run (``calls_budget``); ``None`` = unlimited.
 DEFAULT_MAX_CALLS = 30
@@ -205,6 +219,9 @@ class _Run:
         self.locked: dict[str, str] = {}
         self.meter: Meter | None = None
         self.pending_hint: str | None = None
+        #: Per agent step: (task kind, LLM calls it used, whether it ended without a result).
+        self.step_calls: list[tuple[str, int, bool]] = []
+        self.wasted_calls = 0
         self.hints: list[str] = []
         self.repl_warnings: list[str] = []
         self.replies: list[str] = []
@@ -357,6 +374,15 @@ class _Run:
         ``extra`` tests). Locked tests live in ``self.locked``, never in a candidate, and are
         never passed to ruff. No-op without ruff or with ``lint=False``.
         """
+        if fix_script and self.security_check:
+            narrowed, changes = narrow_chmod_masks(candidate.script)
+            if changes:
+                candidate = Candidate(script=narrowed, tests=candidate.tests)
+                self._hint(
+                    "the forge narrowed a chmod mask in the script ("
+                    + ", ".join(dict.fromkeys(changes))
+                    + ") so the security check (ruff S103) accepts it"
+                )
         if not self.lint:
             return candidate
         files: dict[str, str] = {}
@@ -500,37 +526,119 @@ class _Run:
 
     def _write_agent(self, kind: str, inputs: dict[str, object]) -> str:
         assert self.meter is not None
-        reason = self.meter.exhausted()
-        if reason:
-            raise BudgetPoolExhaustedError(reason)
-        task = _prompts.TASKS[kind] + "\n\n" + _prompts.AGENT_RULES
+        self._check_step_budget()
+        task = _prompts.TASKS[kind] + "\n\n" + _prompts.agent_rules(kind, inputs)
         if self.self_check:
             task += "\n\n" + _prompts.SELF_CHECK
-        if self.pending_hint:
-            inputs = {**inputs, "previous_attempt_problem": self.pending_hint}
-            task += (
-                "\n\n`previous_attempt_problem` says why your last attempt at this step "
-                "failed; avoid it."
-            )
-        with ExitStack() as stack:
-            rc, rcost = self.meter.remaining_calls(), self.meter.remaining_cost()
-            if rc is not None or rcost is not None:
-                stack.enter_context(BudgetPool(calls_budget=rc, cost_budget=rcost))
-            hooks: list[Any] = [ReplCoach()]
-            if self.max_agent_turns is not None:
-                hooks.append(IterationLimit(self.max_agent_turns))
-            out = invoke(
-                ReturnType(str),
-                *hooks,
-                task=task,
-                script_name=self.script_name,
-                **inputs,
-            )
+        start_calls = self.meter.calls
+        try:
+            try:
+                out = self._invoke_agent(task, inputs, self.pending_hint)
+            except (BudgetPoolExhaustedError, LLMError):
+                raise
+            except Exception as exc:
+                # The model raised a give-up ("Unable to produce ...", "Not implemented")
+                # instead of returning a file. Almost always it believes it must retype the
+                # whole file: retry once, telling it to edit the file already in the REPL.
+                if not is_give_up(_error_text(exc)) or not self._can_retry_step():
+                    raise
+                self._hint(_GIVE_UP_RETRY_HINT)
+                out = self._invoke_agent(task, inputs, _prompts.COACH_GIVE_UP)
+            self._reject_stub(kind, inputs, out)
+        except BaseException:
+            self._record_step_calls(kind, self.meter.calls - start_calls, wasted=True)
+            raise
+        self._record_step_calls(kind, self.meter.calls - start_calls, wasted=False)
         if "```" in out:  # the model fenced its answer anyway
             out = extract_code(out)
         if not out.strip():
             raise NoCodeError("the model returned an empty string")
         return out if kind != "improve_tests" or not is_empty_tests(out) else ""
+
+    def _invoke_agent(
+        self, task: str, inputs: dict[str, object], problem: str | None
+    ) -> str:
+        """One agent invoke (a step's REPL turns), inside a pool of the calls still left."""
+        assert self.meter is not None
+        if problem:
+            inputs = {**inputs, "previous_attempt_problem": problem}
+            task += (
+                "\n\n`previous_attempt_problem` says why your last attempt at this step "
+                "failed; avoid it."
+            )
+        used_before = self.meter.calls
+        rc, rcost = self.meter.remaining_calls(), self.meter.remaining_cost()
+        try:
+            with ExitStack() as stack:
+                if rc is not None or rcost is not None:
+                    stack.enter_context(BudgetPool(calls_budget=rc, cost_budget=rcost))
+                hooks: list[Any] = [ReplCoach()]
+                if self.max_agent_turns is not None:
+                    hooks.append(IterationLimit(self.max_agent_turns))
+                return invoke(
+                    ReturnType(str),
+                    *hooks,
+                    task=task,
+                    script_name=self.script_name,
+                    **inputs,
+                )
+        except BudgetPoolExhaustedError as exc:
+            if rc is None or "calls budget" not in str(exc):
+                raise
+            raise BudgetPoolExhaustedError(
+                self._budget_text(used_before, f"the {rc} left for it ran out")
+            ) from exc
+
+    def _budget_text(self, used_before: int, tail: str) -> str:
+        """The one-line reason a stage ran out of LLM calls (names the budget's scope)."""
+        assert self.meter is not None
+        return (
+            f"stage LLM-call budget of {self.meter.calls_budget} used up: {used_before} "
+            f"calls were used before this step, {tail} (--max-calls is counted per stage)"
+        )
+
+    def _check_step_budget(self) -> None:
+        """End the stage, with a message naming the budget, once no call is left."""
+        assert self.meter is not None
+        rc = self.meter.remaining_calls()
+        if rc is not None and rc <= 0:
+            raise BudgetPoolExhaustedError(
+                self._budget_text(self.meter.calls, "none were left for a new step")
+            )
+        if reason := self.meter.exhausted():  # the cost budget
+            raise BudgetPoolExhaustedError(reason)
+
+    def _can_retry_step(self) -> bool:
+        assert self.meter is not None
+        rc = self.meter.remaining_calls()
+        return rc is None or rc >= MIN_STEP_CALLS
+
+    def _reject_stub(self, kind: str, inputs: dict[str, object], out: str) -> None:
+        """Refuse a script step's reply that is a stub or an apology instead of the file.
+
+        A model that gives up sometimes returns a few lines ("this placeholder indicates a full
+        implementation is needed") rather than raising. Accepting it would replace a 500-line
+        script with nothing, so the step fails and the previous attempt is kept.
+        """
+        old = (
+            inputs.get("script")
+            if kind in ("repair_script", "improve_script")
+            else None
+        )
+        if not isinstance(old, str) or len(old) < _STUB_MIN_OLD:
+            return
+        if len(out.strip()) < len(old) * _STUB_RATIO or (
+            len(out) < _STUB_MIN_OLD and is_give_up(out)
+        ):
+            raise NoCodeError(
+                f"the model returned {len(out.strip())} characters for a script of "
+                f"{len(old)}: a stub or a refusal, not the file; unable to use it"
+            )
+
+    def _record_step_calls(self, kind: str, calls: int, *, wasted: bool) -> None:
+        self.step_calls.append((kind, calls, wasted))
+        if wasted:
+            self.wasted_calls += calls
 
     # --- failure bookkeeping ----------------------------------------------------
 
@@ -548,8 +656,9 @@ class _Run:
                 )
             return
         self.pending_hint = hint_for(text) or (
-            f"your last attempt ended with an error ({text.splitlines()[-1]}); return the "
-            "file text as a str on your first turn"
+            f"your last attempt ended with an error ({text.splitlines()[-1]}); this step "
+            "is an edit, not a rewrite: change the file already bound in the REPL with "
+            ".replace(old, new, 1), check the result changed, and return it"
         )
         self._hint(_AGENT_HINT)
         if self.requested_mode == "auto":
@@ -694,6 +803,9 @@ def _finish(
         candidate = best.candidate if best is not None else produced[-1].candidate
     else:
         candidate = None
+    meter = run.meter
+    if status == "budget_exhausted" and meter is not None:
+        run._hint(_budget_hint(meter.calls_budget, run.max_agent_turns))
     return ForgeResult(
         status=status,  # type: ignore[arg-type]
         iterations=history,
@@ -705,6 +817,20 @@ def _finish(
         hints=list(run.hints),
         repl_warnings=list(run.repl_warnings),
         best_index=best.index if best is not None else None,
+        calls_used=meter.calls if meter is not None else None,
+        calls_budget=meter.calls_budget if meter is not None else None,
+        calls_wasted=run.wasted_calls,
+    )
+
+
+def _budget_hint(budget: int | None, turns: int | None) -> str:
+    per = turns or 10
+    return (
+        f"--max-calls ({budget}) is the LLM-call budget of ONE stage (each pipeline stage gets "
+        f"its own) and every REPL turn of every agent step uses one call: a stuck step can use "
+        f"{per} calls, so that budget covers only about {(budget or 0) // per} such steps "
+        "however high --max-iterations is. Raise --max-calls (rule of thumb: iterations x 2 "
+        "steps x --repl-iterations, plus the review calls) or lower --repl-iterations"
     )
 
 
@@ -835,6 +961,79 @@ def _best(history: list[Iteration]) -> Iteration | None:
         if best is None or it.report.score <= best.report.score:  # type: ignore[union-attr]
             best = it
     return best
+
+
+_FINDING = re.compile(
+    r"^[^\s:]+:(?P<line>\d+)(?::\d+)?:\s*(?P<code>[A-Z]+\d+)\s+(?P<msg>.*)$",
+    re.MULTILINE,
+)
+
+
+def _security_findings(report: RunReport | None) -> list[tuple[int, str, str]]:
+    """The ruff `S` findings of a failed security check as `(line, code, message)`."""
+    if report is None:
+        return []
+    out: list[tuple[int, str, str]] = []
+    for c in report.failed:
+        if c.name == "security":
+            out.extend(
+                (int(m["line"]), m["code"], m["msg"].strip())
+                for m in _FINDING.finditer(c.output)
+            )
+    return out
+
+
+def _security_signature(report: RunReport | None) -> frozenset[tuple[str, str]]:
+    return frozenset(
+        (code, re.sub(r"\d+", "N", msg)) for _, code, msg in _security_findings(report)
+    )
+
+
+def _focus_note(history: list[Iteration], prev: Iteration) -> str | None:
+    """A targeted note for a repair whose only blocker is a lint-style security finding.
+
+    Names the flagged source line and its fix, tells the model to change nothing else when the
+    tests already pass, and, when the same finding has survived three attempts in a row,
+    says so: retyping the file around it evidently does not remove it.
+    """
+    candidate, report = prev.candidate, prev.report
+    findings = _security_findings(report)
+    if candidate is None or report is None or not findings:
+        return None
+    lines = candidate.script.splitlines()
+    shown = []
+    for number, code, msg in findings[:5]:
+        text = lines[number - 1].strip() if 0 < number <= len(lines) else "?"
+        fix = SECURITY_FIXES.get(code, "see the secure-coding rules")
+        shown.append(f"  line {number}: {text}  ->  {code} {msg}. Fix: {fix}")
+    parts = []
+    if [c.name for c in report.failed] == ["security"]:
+        parts.append(
+            "Only the security check failed; the tests all pass. Change ONLY the flagged "
+            "line(s) below and leave everything else exactly as it is."
+        )
+    seen = [it for it in history if it.candidate is not None and it.report is not None]
+    sig = _security_signature(report)
+    run_length = 0
+    for it in reversed(seen):
+        if _security_signature(it.report) != sig:
+            break
+        run_length += 1
+    if run_length >= _STALL_ATTEMPTS:
+        parts.append(
+            f"The same security finding has survived the last {run_length} attempts: "
+            "rewriting the file around it did not remove it. Make exactly the edit below "
+            "with `script.replace(...)` and change nothing else."
+        )
+    parts.append("Flagged:\n" + "\n".join(shown))
+    return "\n".join(parts)
+
+
+def _script_note(history: list[Iteration], prev: Iteration) -> str | None:
+    """The `note` of a script repair: the regression note and the targeted security note."""
+    notes = [_regression_note(history, prev), _focus_note(history, prev)]
+    joined = "\n\n".join(n for n in notes if n)
+    return joined or None
 
 
 def _regression_note(history: list[Iteration], base: Iteration) -> str | None:
@@ -1055,6 +1254,12 @@ _TRUNCATED_HINT = (
 )
 
 
+_GIVE_UP_RETRY_HINT = (
+    'a model step gave up (it raised "Unable to produce ..." / "Not implemented" or '
+    "apologised); it was retried once with a nudge to edit the file already bound in the "
+    "REPL instead of retyping it"
+)
+
 _REFUSAL_HINT = (
     "the model refused the request (a refusal reply, not code, so nothing was taken from it); "
     "try --reasoning-effort low or a different model, or rephrase the spec in neutral terms"
@@ -1224,7 +1429,7 @@ def generate(
                 script=c.script,
                 tests=tests,
                 report=report,
-                note=_regression_note(history, prev),
+                note=_script_note(history, prev),
             )
             return Candidate(script=script, tests=tests)
 
@@ -1453,7 +1658,7 @@ def improve(
                     locked_tests=locked_text,
                     extra_tests=extra or None,
                     report=report,
-                    note=_regression_note(history, prev),
+                    note=_script_note(history, prev),
                 )
                 return Candidate(script=new, tests=extra)
 

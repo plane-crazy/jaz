@@ -159,6 +159,44 @@ _SECURITY_ADVICE = (
     "(no shell=True / os.system, no eval/exec/pickle/unsafe yaml, no hardcoded secrets, "
     "safe temp files and paths, strong hashes)."
 )
+#: A concrete fix for the ruff `S` rules a model most often trips over, shown next to the
+#: finding so the repair is a one-line edit instead of a rewrite.
+SECURITY_FIXES = {
+    "S103": (
+        "change the mask to 0o700 (or 0o744, 0o600, 0o644) or delete the `os.chmod` call: "
+        "the check rejects any mask with group-execute or others-write bits (0o755, 0o750, "
+        "0o775, 0o777 ...) and the spec does not need them. Edit only that line."
+    ),
+    "S108": "use `tempfile` (`tempfile.mkstemp` / `TemporaryDirectory`), not a fixed /tmp path.",
+    "S105": "do not hardcode a password/token; read it from an argument or the environment.",
+    "S106": "do not hardcode a password/token; read it from an argument or the environment.",
+    "S113": "give the network call an explicit `timeout=`.",
+    "S301": "do not use `pickle` on data you did not create; use json.",
+    "S307": "do not use `eval`; parse the value (`ast.literal_eval`, `int`, `json.loads`).",
+    "S324": "use `hashlib.sha256` (never md5/sha1) for hashing.",
+    "S102": "do not use `exec`.",
+    "S506": "use `yaml.safe_load`.",
+    "S602": "pass a list of arguments to `subprocess.run([...])`; never `shell=True`.",
+    "S605": "use `subprocess.run([...])` with a list of arguments, not `os.system`.",
+    "S608": "use `?` placeholders in SQL, not string formatting.",
+}
+_SECURITY_CODE = re.compile(r"\b(S\d{3})\b")
+
+
+def security_advice(output: str) -> str:
+    """The advice appended to a failed `security` check: the generic rules plus, for each ruff
+    `S` code in `output` that has one, the specific fix."""
+    lines = []
+    for code in dict.fromkeys(_SECURITY_CODE.findall(output)):
+        fix = SECURITY_FIXES.get(code)
+        if fix:
+            lines.append(f"- {code}: {fix}")
+    advice = _SECURITY_ADVICE
+    if lines:
+        advice += "\nHow to fix:\n" + "\n".join(lines)
+    return advice
+
+
 _ARG_LIBS = {"argparse", "optparse", "click", "typer", "fire", "docopt"}
 
 
@@ -657,7 +695,7 @@ def run_checks(
                         "\n[security: ruff itself failed; the script was not checked]"
                     )
                 elif not found.passed:
-                    found.output = found.output.rstrip() + _SECURITY_ADVICE
+                    found.output = found.output.rstrip() + security_advice(found.output)
                 report.checks.append(found)
             else:
                 why = "disabled" if not security_check else "ruff is not installed"

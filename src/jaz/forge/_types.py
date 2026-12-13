@@ -300,6 +300,12 @@ class ForgeResult:
     #: ``Iteration.index`` of ``candidate`` when it is the best-scoring one and nothing
     #: passed (else ``None``).
     best_index: int | None = None
+    #: LLM calls the run made (agent REPL turns, direct replies and reviews), the budget it ran
+    #: under (None = unlimited), and how many of the calls were spent in agent steps that
+    #: ended without a result (gave up, ran out of REPL turns, hit the budget).
+    calls_used: int | None = None
+    calls_budget: int | None = None
+    calls_wasted: int = 0
 
     def __post_init__(self) -> None:
         if not self.tests_name:
@@ -342,6 +348,14 @@ class ForgeResult:
                 f"best candidate so far: #{self.best_index} (fewest/least severe failures); "
                 "it is the one returned and written with --write-failed"
             )
+        if self.calls_used is not None:
+            budget = f" of {self.calls_budget}" if self.calls_budget is not None else ""
+            wasted = (
+                f"; {self.calls_wasted} of them in agent steps that ended without a result"
+                if self.calls_wasted
+                else ""
+            )
+            lines.append(f"LLM calls: {self.calls_used}{budget} used{wasted}")
         lines.extend(f"hint: {h}" for h in self.hints)
         return "\n".join(lines)
 
