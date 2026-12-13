@@ -124,6 +124,16 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   a bulleted list. Findings become a failed `review` check and the next round repairs the tests
   and the script. At most one review per run (per pipeline stage); on the last round findings are
   advisory. No review calls without the flag.
+- forge direct mode: a reply that is a refusal in prose (`I'm sorry, but I can't complete that
+  request.`, straight or curly apostrophes, `I cannot ...`, `As an AI ...`) is now a
+  `RefusalError` (a `NoCodeError`) instead of being treated as Python source. The step is retried
+  once with a short neutral clarification (a benign local software-engineering and unit-test task;
+  reply with one ```python block), within the call budget. If the retry refuses too, the error
+  surfaces and the summary hint says the model refused the request. Short unfenced prose with no
+  Python in it is a `NoCodeError`; unfenced Python with syntax errors is unchanged.
+- forge prompts: the safety-test rules and the `--review` prompt use neutral wording ("removes or
+  modifies files", "generated output") instead of "deletes" / "cleanup script", which some local
+  models took as a reason to refuse.
 
 ## 0.2.1 — 2026-12-07
 

@@ -432,6 +432,18 @@ accepted when the other checks pass. On the last allowed round findings are kept
 error) or whose reply is not `PASS` or a bullet list is skipped with a `hint:`. Without `--review`
 there are no review calls.
 
+### Refusals in direct mode
+
+Some local models occasionally decline a harmless request in prose (`I'm sorry, but I can't
+complete that request.`). Such a reply, with no code fence, is a `RefusalError` rather than
+"code" that fails the syntax check. The step is retried **once**, within the call budget, with a
+short neutral clarification added to the message (this is a benign local software-engineering
+and unit-test task for the user's own files; reply with the complete file in one ```python
+block). If the retry is refused too, the iteration fails with the `RefusalError`, nothing is taken
+from the refusal, and the summary shows `hint: the model refused the request ...`. Short
+unfenced prose with no Python in it is a `NoCodeError`; unfenced Python that has a syntax error
+is still passed to the syntax check as before.
+
 ### Truncated replies (`finish_reason="length"`)
 
 In direct mode, if a reply is cut off by the output token limit (`finish_reason="length"`) before it

@@ -79,11 +79,10 @@ _SPEC_TEST_RULES = """
 - Derive every expected value from `spec`, never from what the script currently does. If the
   script breaks the spec, write the test the spec demands: it must FAIL on the bug, so the
   repair step fixes the script.
-- Test the spec's safety rules as well as its happy path. For anything that deletes, modifies,
-  filters, exports a script, or has a skip/cancel/dry-run mode, assert that kept, excluded or
-  skipped items are NOT deleted, changed or listed in generated output (such as a cleanup
-  script), and that dry-run/skip/cancel leaves every file untouched (compare contents before
-  and after).
+- Test the spec's safety rules as well as its happy path. For anything that removes or modifies
+  files, filters items, writes a script, or has a skip/cancel/dry-run mode, assert that kept,
+  excluded or skipped items are NOT removed, altered, or listed in generated output, and that
+  dry-run/skip/cancel leaves every file untouched (compare contents before and after).
 - Run the code on real directories under `tmp_path` that are not the working directory; do not
   `monkeypatch` away path resolution or error handling, so bugs there (such as assuming the
   current directory) show up.
@@ -195,8 +194,8 @@ Audit `script` against `spec`. Every automated check already passes (syntax, smo
 tests), so look only for concrete semantic bugs: behavior that violates `spec`, or a test that
 asserts something `spec` does not allow (a test that codifies a bug).
 Check in particular:
-- items that must be kept, excluded or skipped being deleted, modified or listed in generated
-  output (for example a cleanup script that deletes the file it was meant to keep);
+- items that must be kept, excluded or skipped being removed, altered or listed in generated
+  output (for example a generated output script that removes the file it was meant to keep);
 - skip, cancel or dry-run modes that still change files;
 - wrong command-line semantics (defaults, exit codes, flags that do the opposite);
 - error handling that assumes the current working directory or leaves partial changes behind.

@@ -30,6 +30,10 @@ class NoCodeError(ValueError):
     """The model's reply held no usable code."""
 
 
+class RefusalError(NoCodeError):
+    """The model declined the request in prose instead of writing code."""
+
+
 class TruncatedReplyError(NoCodeError):
     """No usable code, and the reply was cut off at the output token limit
     (``finish_reason="length"``)."""
@@ -57,6 +61,43 @@ def _strip_prose(text: str) -> str:
         if rest and _compiles(rest):
             return rest
     return text.strip()
+
+
+# A reply that declines: "I'm sorry, but I can't ...", "I cannot complete ...", "As an AI ...".
+# Apostrophes may be straight or curly.
+_REFUSAL = re.compile(
+    r"^\W*(?:"
+    r"(?:i\s*['\u2019]?\s*m|i am)\s+(?:sorry|afraid|unable)"
+    r"|sorry\b"
+    r"|i\s+(?:can\s*not|cannot|can\s*['\u2019]\s*t|won\s*['\u2019]?\s*t|will\s+not|"
+    r"am\s+(?:not\s+able|unable))"
+    r"|unfortunately,?\s+i\b"
+    r"|as\s+an?\s+(?:ai|artificial\s+intelligence|language\s+model)\b"
+    r")",
+    re.IGNORECASE,
+)
+#: Unfenced text that looks like Python: a statement keyword, an assignment, a call, a
+#: decorator, or a ``#`` comment. Its absence in a short reply means plain prose.
+_PY_STRUCTURE = re.compile(
+    r"^\s*(?:import|from|def|class|if|for|while|with|try|except|finally|return|print|raise|"
+    r"async|await|pass|break|continue|yield|assert|del|global|nonlocal|@|#)\b"
+    r'|^\s*[\w.\[\]"\']+\s*(?:=|\+=|-=|\*=|/=)\s*\S'
+    r"|^\s*[\w.]+\(.*\)\s*$"
+    r"|^\s*#!",
+    re.MULTILINE,
+)
+_PROSE_MAX_LINES = 12
+
+
+def is_refusal(text: str) -> bool:
+    """Whether an unfenced reply reads as a refusal rather than as code."""
+    return _REFUSAL.search(text.strip()) is not None
+
+
+def _plain_prose(text: str) -> bool:
+    """Short unfenced text that does not compile and shows no Python structure at all."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return 0 < len(lines) <= _PROSE_MAX_LINES and not _PY_STRUCTURE.search(text)
 
 
 def extract_code(reply: str) -> str:
@@ -90,7 +131,26 @@ def extract_code(reply: str) -> str:
         chosen = _strip_prose(reply) if "```" not in reply else ""
     if not chosen.strip():
         raise NoCodeError("the model's reply contained no code")
+    if "```" not in reply and not _compiles(chosen):
+        # Unfenced text that is not Python: a refusal, or short prose with no code in it,
+        # must not be written out as a .py file. Unfenced Python with a syntax error still
+        # goes on to the syntax check, as before.
+        if is_refusal(chosen):
+            raise RefusalError(
+                "the model refused the request instead of writing code: "
+                + _clip_reply(chosen)
+            )
+        if _plain_prose(chosen):
+            raise NoCodeError(
+                "the model's reply contained no code, only prose: "
+                + _clip_reply(chosen)
+            )
     return chosen.rstrip() + "\n"
+
+
+def _clip_reply(text: str, limit: int = 200) -> str:
+    one = " ".join(text.split())
+    return repr(one if len(one) <= limit else one[: limit - 3] + "...")
 
 
 def is_empty_tests(code: str) -> bool:
@@ -256,3 +316,23 @@ def parse_review(reply: str) -> list[str] | None:
         return []
     found = [m.group(1) for ln in lines if (m := _BULLET.match(ln))]
     return found[:MAX_REVIEW_FINDINGS] or None
+
+
+REFUSAL_CLARIFICATION = (
+    "Clarification: this is a benign local software-engineering task. The user is asking for a "
+    "small utility and its unit tests for their own files, written and run on their own "
+    "machine. Please write the complete Python file and reply with it in one ```python code "
+    "block."
+)
+
+
+def with_refusal_clarification(
+    messages: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """A copy of ``messages`` with :data:`REFUSAL_CLARIFICATION` added to the last user turn."""
+    out = [dict(m) for m in messages]
+    for m in reversed(out):
+        if m.get("role") == "user":
+            m["content"] = f"{m.get('content', '')}\n\n{REFUSAL_CLARIFICATION}"
+            break
+    return out

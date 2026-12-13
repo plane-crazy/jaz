@@ -46,6 +46,7 @@ from ._coach import ReplCoach, hint_for, quiet_repl_warnings
 from ._direct import (
     Meter,
     NoCodeError,
+    RefusalError,
     TruncatedReplyError,
     extract_code,
     is_empty_tests,
@@ -54,6 +55,7 @@ from ._direct import (
     render_messages,
     render_review_messages,
     truncation_message,
+    with_refusal_clarification,
 )
 from ._runner import autofix_sources, run_checks
 from ._sandbox import ensure_docker_sandbox
@@ -391,16 +393,35 @@ class _Run:
                 **inputs,
             },
         )
+        try:
+            code = self._direct_step(messages)
+        except RefusalError:
+            if self.meter.exhausted():
+                raise
+            # One retry with a short, neutral clarification: local models sometimes decline a
+            # benign request.
+            code = self._direct_step(with_refusal_clarification(messages), retry=True)
+        return "" if kind == "improve_tests" and is_empty_tests(code) else code
+
+    def _direct_step(
+        self, messages: list[dict[str, str]], *, retry: bool = False
+    ) -> str:
+        assert self.meter is not None
         response = self.meter.direct_response(messages)
         reply = response.content or ""
         self.replies.append(reply)
         try:
-            code = extract_code(reply)
+            return extract_code(reply)
+        except RefusalError as exc:
+            if retry:
+                raise RefusalError(
+                    f"{exc} (also after one retry with a clarification)"
+                ) from None
+            raise
         except NoCodeError:
             if response.extra.get("finish_reason") == "length":
                 raise TruncatedReplyError(truncation_message(response)) from None
             raise
-        return "" if kind == "improve_tests" and is_empty_tests(code) else code
 
     def _write_agent(self, kind: str, inputs: dict[str, object]) -> str:
         assert self.meter is not None
@@ -443,6 +464,8 @@ class _Run:
         if self.mode_now == "direct":
             if isinstance(exc, TruncatedReplyError):
                 self._hint(_TRUNCATED_HINT)
+            elif isinstance(exc, RefusalError):
+                self._hint(_REFUSAL_HINT)
             else:
                 self._hint(
                     "the model's reply held no usable code; a larger or code-tuned model "
@@ -881,6 +904,12 @@ _TRUNCATED_HINT = (
     'the model\'s reply was cut off by the output token limit (finish_reason="length"): '
     "raise --max-tokens (default 10000), or use --reasoning-effort low so fewer tokens go "
     "to reasoning"
+)
+
+
+_REFUSAL_HINT = (
+    "the model refused the request (a refusal reply, not code, so nothing was taken from it); "
+    "try --reasoning-effort low or a different model, or rephrase the spec in neutral terms"
 )
 
 

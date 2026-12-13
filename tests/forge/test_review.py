@@ -53,7 +53,7 @@ def test_spec_test_rules_are_in_the_test_writing_prompts(kind: str) -> None:
     assert f"Derive every expected value from `{source}`" in text
     assert "must FAIL on the bug" in text
     assert "dry-run/skip/cancel leaves every file untouched" in text
-    assert "NOT deleted, changed or listed in generated" in text
+    assert "NOT removed, altered, or listed in generated" in text
     assert (
         "real directories under `tmp_path` that are not the working directory" in text
     )
