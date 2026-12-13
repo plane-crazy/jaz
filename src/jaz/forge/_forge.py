@@ -91,7 +91,8 @@ DEFAULT_MAX_CALLS = 30
 _AGENT_HINT = (
     "the model struggled with the agent REPL; try --mode direct, which asks for the file in "
     "a fenced code block instead (the model raised, tried to import/compile there, or "
-    "never returned a value)"
+    'never returned a value); if a step ran out of REPL turns ("No return value after N '
+    'REPL iterations"), --max-turns/--repl-iterations N raises that limit'
 )
 
 
@@ -125,6 +126,10 @@ class _Run:
     ) -> None:
         if max_iterations < 1:
             raise ValueError(f"max_iterations must be >= 1, got {max_iterations}")
+        if max_agent_turns is not None and max_agent_turns < 1:
+            raise ValueError(
+                f"max_agent_turns must be >= 1 or None (no cap), got {max_agent_turns}"
+            )
         if sandbox not in ("none", "docker"):
             raise ValueError(f"sandbox must be 'none' or 'docker', got {sandbox!r}")
         if mode not in ("auto", "agent", "direct"):

@@ -142,6 +142,12 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   clearly cannot succeed on retry (context length exceeded, invalid or unknown model, bad key,
   content policy), still stops with `llm_error`. The optional `--review` call retries once after
   a transient 400 and is otherwise skipped as before.
+- `jaz-forge --repl-iterations N`: an alias of the existing `--max-turns N` (REPL turns the agent
+  may take in one model step), on `generate`, `improve` and `pipeline`. Default stays 6; `0` is
+  unlimited; negative or non-numeric values are rejected. Agent mode only (including the agent
+  path of `--mode auto`), no effect in `--mode direct`. Each turn is an LLM call and counts
+  against `--max-calls`. The agent-REPL hint now mentions the flag. The Python API's
+  `max_agent_turns` now rejects values below 1 (use `None` for no cap).
 
 ## 0.2.1 — 2026-12-07
 

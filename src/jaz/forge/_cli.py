@@ -172,6 +172,21 @@ def _build_llm(
     return LiteLLM(model=model, **params)
 
 
+def _turns_arg(text: str) -> int:
+    """``--max-turns`` / ``--repl-iterations``: a whole number, 0 or more (0 = unlimited)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"--max-turns must be a whole number, got {text!r}"
+        ) from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(
+            f"--max-turns must be 0 or more (0 = unlimited), got {value}"
+        )
+    return value
+
+
 def _max_tokens_arg(text: str) -> int:
     """``--max-tokens``: a whole number, 0 or more (0 = unlimited)."""
     try:
@@ -260,9 +275,16 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-iterations", type=int, default=10)
     p.add_argument(
         "--max-turns",
-        type=int,
+        "--repl-iterations",
+        dest="max_turns",
+        type=_turns_arg,
         default=DEFAULT_MAX_AGENT_TURNS,
-        help="max agent turns per model step, agent mode only (0 = unlimited)",
+        metavar="N",
+        help="max REPL turns (agent iterations) the agent may take in one model step, "
+        f"e.g. writing or repairing a file (default {DEFAULT_MAX_AGENT_TURNS}; 0 = unlimited). "
+        "Agent mode only, including the agent path of --mode auto: it has no effect in "
+        "--mode direct, where each step is one chat completion. Every turn is an LLM call "
+        "and counts against --max-calls",
     )
     p.add_argument(
         "--max-cost", type=float, default=None, help="USD budget for the whole run"
