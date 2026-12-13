@@ -134,6 +134,14 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 - forge prompts: the safety-test rules and the `--review` prompt use neutral wording ("removes or
   modifies files", "generated output") instead of "deletes" / "cleanup script", which some local
   models took as a reason to refuse.
+- forge: a `BadRequestError` (HTTP 400) from the model server no longer ends the run at once.
+  Local servers such as LM Studio can reject a single malformed reply (for example a
+  hallucinated channel marker) with a bare `Error code: 400`. Up to two such rejected steps in a
+  row are recorded as failed iterations ("continuing with the next iteration") and the run goes
+  on; the counter resets after any step that got an answer. A third in a row, or a 400 that
+  clearly cannot succeed on retry (context length exceeded, invalid or unknown model, bad key,
+  content policy), still stops with `llm_error`. The optional `--review` call retries once after
+  a transient 400 and is otherwise skipped as before.
 
 ## 0.2.1 — 2026-12-07
 

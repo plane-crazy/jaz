@@ -39,7 +39,13 @@ logger = logging.getLogger(__name__)
 from .._config import ConfigOverride, get_config
 from .._invoke import invoke
 from .._scope import scope
-from ..exceptions import BudgetPoolExhaustedError, LLMError
+from ..exceptions import (
+    BadRequestError,
+    BudgetPoolExhaustedError,
+    ContentPolicyViolationError,
+    ContextWindowExceededError,
+    LLMError,
+)
 from ..hooks import BudgetPool, IterationLimit, ReturnType
 from . import _prompts
 from ._coach import ReplCoach, hint_for, quiet_repl_warnings
@@ -155,6 +161,8 @@ class _Run:
         #: What the review checks the script against: the spec (``improve``: the goal).
         self.review_spec = ""
         self.review_locked = ""
+        #: ``BadRequestError`` steps in a row (reset by any step that got an answer).
+        self.bad_requests = 0
         self.self_check = self_check
         self.on_iteration = on_iteration
         self.on_phase = on_phase
@@ -257,11 +265,28 @@ class _Run:
         )
         try:
             reply = self.meter.direct_response(messages).content or ""
-        except (BudgetPoolExhaustedError, LLMError) as exc:
+        except BudgetPoolExhaustedError as exc:
             self._hint(
                 f"the spec review was skipped: {_error_text(exc).splitlines()[-1]}"
             )
             return None
+        except LLMError as exc:
+            if _transient_bad_request(exc) and not (
+                self.meter and self.meter.exhausted()
+            ):
+                try:  # one retry: the server rejected this one reply, not the request
+                    reply = self.meter.direct_response(messages).content or ""
+                except (BudgetPoolExhaustedError, LLMError) as again:
+                    self._hint(
+                        "the spec review was skipped: "
+                        + _error_text(again).splitlines()[-1]
+                    )
+                    return None
+            else:
+                self._hint(
+                    f"the spec review was skipped: {_error_text(exc).splitlines()[-1]}"
+                )
+                return None
         self.replies.append(reply)
         findings = parse_review(reply)
         if findings is None:
@@ -634,6 +659,34 @@ def _finish(
     )
 
 
+#: How many ``BadRequestError`` (HTTP 400) steps in a row are tolerated as transient before
+#: the run stops with ``llm_error``.
+MAX_BAD_REQUESTS = 2
+
+_PERMANENT_400 = re.compile(
+    r"context (?:length|window|size)|maximum context|too many tokens|exceeds? .{0,40}context|"
+    r"n_ctx|prompt is too long|input is too long|"
+    r"(?:invalid|unknown|unsupported|no such) model|model .{0,60}(?:not found|does not exist|"
+    r"not loaded|is not supported)|invalid[_ ]api[_ ]key|incorrect api key|"
+    r"unsupported (?:parameter|value)|invalid[_ ]request_error.{0,80}parameter",
+    re.IGNORECASE,
+)
+
+
+def _permanent_bad_request(exc: BaseException) -> bool:
+    """Whether a ``BadRequestError`` is one that resending cannot fix: the input is too long
+    for the context, the model is wrong or missing, the key is bad, a parameter is invalid, or
+    the content was blocked. Everything else (a bare ``Error code: 400``, a server that could
+    not parse the model's reply) is treated as transient."""
+    if isinstance(exc, ContextWindowExceededError | ContentPolicyViolationError):
+        return True
+    return _PERMANENT_400.search(str(exc)) is not None
+
+
+def _transient_bad_request(exc: BaseException) -> bool:
+    return isinstance(exc, BadRequestError) and not _permanent_bad_request(exc)
+
+
 def _step(
     run: _Run, history: list[Iteration], phase: Phase, produce: Callable[[], Candidate]
 ) -> tuple[Iteration | None, str | None]:
@@ -646,6 +699,24 @@ def _step(
     except BudgetPoolExhaustedError as exc:
         _record(run, history, phase, start, mode, None, None, _error_text(exc))
         return None, "budget_exhausted"
+    except BadRequestError as exc:
+        text = _error_text(exc)
+        run.bad_requests += 1
+        if _permanent_bad_request(exc) or run.bad_requests > MAX_BAD_REQUESTS:
+            if not _permanent_bad_request(exc):
+                text += (
+                    f"\n({run.bad_requests} rejected requests (HTTP 400) in a row; "
+                    "giving up)"
+                )
+            _record(run, history, phase, start, mode, None, None, text)
+            return None, "llm_error"
+        # A transient rejection, such as a local server failing to parse one reply: this
+        # iteration is lost, the run goes on.
+        text += (
+            f"\n(rejected request {run.bad_requests} of {MAX_BAD_REQUESTS} in a row; "
+            "continuing with the next iteration)"
+        )
+        return _record(run, history, phase, start, mode, None, None, text), None
     except LLMError as exc:
         _record(run, history, phase, start, mode, None, None, _error_text(exc))
         return None, "llm_error"
@@ -655,8 +726,10 @@ def _step(
         # here: `ambient()` checks the config before the first step.
         text = _error_text(exc)
         run.note_failure(exc, text)
+        run.bad_requests = 0
         return _record(run, history, phase, start, mode, None, None, text), None
     run.pending_hint = None
+    run.bad_requests = 0
     # The baseline's script is the user's original: only the tests written for it are tidied.
     candidate = run.autofix(candidate, fix_script=phase != "baseline")
     report = run.check(candidate)

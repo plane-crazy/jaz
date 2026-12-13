@@ -432,6 +432,18 @@ accepted when the other checks pass. On the last allowed round findings are kept
 error) or whose reply is not `PASS` or a bullet list is skipped with a `hint:`. Without `--review`
 there are no review calls.
 
+### Rejected requests (HTTP 400)
+
+A `BadRequestError` used to end the run with `llm_error`. Some local servers reject one bad reply
+from the model (LM Studio, for example, answers a bare `Error code: 400` when its parser cannot
+read a reply) even though the next request works. Such a step is now recorded as a failed
+iteration with `(rejected request N of 2 in a row; continuing with the next iteration)`, and the
+run continues from its best attempt. The count resets after any step that got an answer. After
+three rejected steps in a row the run stops with `llm_error` (`3 rejected requests ... giving
+up`). A 400 whose message shows it cannot succeed on retry (context length exceeded, invalid or
+unknown model, bad key, content policy) stops at once. The optional `--review` call retries once
+after a transient 400, then is skipped with a `hint:`.
+
 ### Refusals in direct mode
 
 Some local models occasionally decline a harmless request in prose (`I'm sorry, but I can't
