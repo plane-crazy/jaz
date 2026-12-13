@@ -30,6 +30,11 @@ class NoCodeError(ValueError):
     """The model's reply held no usable code."""
 
 
+class TruncatedReplyError(NoCodeError):
+    """No usable code, and the reply was cut off at the output token limit
+    (``finish_reason="length"``)."""
+
+
 def _code_lines(code: str) -> int:
     return sum(
         1 for ln in code.splitlines() if ln.strip() and not ln.strip().startswith("#")
@@ -173,10 +178,30 @@ class Meter(BaseLLM):
 
     def direct(self, messages: list[dict[str, str]]) -> str:
         """One budget-checked chat completion; returns the reply text."""
+        return self.direct_response(messages).content or ""
+
+    def direct_response(self, messages: list[dict[str, str]]) -> LLMResponse:
+        """Like :meth:`direct`, but returns the whole response (``extra["finish_reason"]``
+        says whether the reply was cut off)."""
         reason = self.exhausted()
         if reason:
             raise BudgetPoolExhaustedError(reason)
-        return self.complete(messages).content or ""
+        return self.complete(messages)
+
+
+def truncation_message(response: LLMResponse) -> str:
+    """The ``NoCodeError`` text for a reply cut off at the output token limit."""
+    counts = []
+    if response.completion_tokens is not None:
+        counts.append(f"output tokens: {response.completion_tokens}")
+    reasoning = response.extra.get("reasoning_tokens")
+    if reasoning is not None:
+        counts.append(f"reasoning tokens: {reasoning}")
+    detail = f" ({', '.join(counts)})" if counts else ""
+    return (
+        'the model\'s reply was truncated by the max_tokens limit (finish_reason="length")'
+        f"{detail} before it contained usable code"
+    )
 
 
 LOCAL_PREFIXES = (

@@ -46,10 +46,12 @@ from ._coach import ReplCoach, hint_for, quiet_repl_warnings
 from ._direct import (
     Meter,
     NoCodeError,
+    TruncatedReplyError,
     extract_code,
     is_empty_tests,
     looks_local,
     render_messages,
+    truncation_message,
 )
 from ._runner import autofix_sources, run_checks
 from ._sandbox import ensure_docker_sandbox
@@ -332,9 +334,15 @@ class _Run:
                 **inputs,
             },
         )
-        reply = self.meter.direct(messages)
+        response = self.meter.direct_response(messages)
+        reply = response.content or ""
         self.replies.append(reply)
-        code = extract_code(reply)
+        try:
+            code = extract_code(reply)
+        except NoCodeError:
+            if response.extra.get("finish_reason") == "length":
+                raise TruncatedReplyError(truncation_message(response)) from None
+            raise
         return "" if kind == "improve_tests" and is_empty_tests(code) else code
 
     def _write_agent(self, kind: str, inputs: dict[str, object]) -> str:
@@ -376,10 +384,13 @@ class _Run:
     def note_failure(self, exc: Exception, text: str) -> None:
         """A step died inside the model/agent (not an LLM or budget error)."""
         if self.mode_now == "direct":
-            self._hint(
-                "the model's reply held no usable code; a larger or code-tuned model "
-                "may do better"
-            )
+            if isinstance(exc, TruncatedReplyError):
+                self._hint(_TRUNCATED_HINT)
+            else:
+                self._hint(
+                    "the model's reply held no usable code; a larger or code-tuned model "
+                    "may do better"
+                )
             return
         self.pending_hint = hint_for(text) or (
             f"your last attempt ended with an error ({text.splitlines()[-1]}); return the "
@@ -788,6 +799,13 @@ def _repeat_note(history: list[Iteration]) -> str | None:
         "Look for hardcoded Unix paths, files outside `tmp_path`, wrong expected values or "
         "assumptions the spec does not make, and fix the tests."
     )
+
+
+_TRUNCATED_HINT = (
+    'the model\'s reply was cut off by the output token limit (finish_reason="length"): '
+    "raise --max-tokens (default 10000), or use --reasoning-effort low so fewer tokens go "
+    "to reasoning"
+)
 
 
 _COMMON_DOC = """

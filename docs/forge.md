@@ -414,6 +414,19 @@ jaz-forge pipeline specs/ -o dupfinder.py --from-stage 02   # redo stage 2 onwar
 From Python: `from jaz.forge import pipeline` gives a `PipelineResult` (`.passed`, `.stages`,
 `.files()`); `improve()` accepts `tests={"file.py": source, ...}` to lock several test files.
 
+### Truncated replies (`finish_reason="length"`)
+
+In direct mode, if a reply is cut off by the output token limit (`finish_reason="length"`) before it
+holds usable code (empty content, or a code fence opened but cut off before any code), the failed
+iteration says so instead of only "no code": `the model's reply was truncated by the max_tokens
+limit (finish_reason="length") (output tokens: 10000, reasoning tokens: 9500) before it contained
+usable code` (the token counts appear when the backend reports them). The summary then shows
+`hint: the model's reply was cut off by the output token limit (finish_reason="length"): raise
+--max-tokens (default 10000), or use --reasoning-effort low so fewer tokens go to reasoning`.
+Reasoning models spend part of the same limit on reasoning, so a low `--reasoning-effort` can leave
+room for the code. Any other `finish_reason` keeps the old message and hint. A reply cut off after
+some code is used as before and fails the syntax check.
+
 ## Local servers: API keys and strict chat templates
 
 **API key.** The `openai/...` route refuses to send a request without some key, even to a local

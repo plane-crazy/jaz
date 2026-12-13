@@ -107,6 +107,11 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   accepted as a synonym). Models that LiteLLM says do not take the parameter (for example
   `gpt-4o`) get a note and the request is sent without it, instead of failing. The Copilot
   backend receives it; `off` sends nothing there either.
+- forge direct mode: when a reply is cut off by the output token limit (`finish_reason="length"`)
+  and holds no usable code, the `NoCodeError` now says the reply was truncated by `max_tokens`
+  (with output and reasoning token counts when reported), and the summary hint suggests raising
+  `--max-tokens` or using `--reasoning-effort low` instead of blaming the model's size. Other
+  finish reasons keep the old message and hint.
 
 ## 0.2.1 — 2026-12-07
 
