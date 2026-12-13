@@ -50,13 +50,16 @@ from ._direct import (
     extract_code,
     is_empty_tests,
     looks_local,
+    parse_review,
     render_messages,
+    render_review_messages,
     truncation_message,
 )
 from ._runner import autofix_sources, run_checks
 from ._sandbox import ensure_docker_sandbox
 from ._types import (
     Candidate,
+    CheckResult,
     Constraints,
     ForgeResult,
     Iteration,
@@ -110,6 +113,7 @@ class _Run:
         sandbox: Literal["none", "docker"] = "none",
         sandbox_image: str | None = None,
         security_check: bool = True,
+        review: bool = False,
     ) -> None:
         if max_iterations < 1:
             raise ValueError(f"max_iterations must be >= 1, got {max_iterations}")
@@ -143,6 +147,12 @@ class _Run:
         self.sandbox = sandbox
         self.sandbox_image = sandbox_image
         self.security_check = security_check
+        self.review = review
+        #: Spec-audit passes made so far; at most ``MAX_REVIEWS`` per run.
+        self.reviews_done = 0
+        #: What the review checks the script against: the spec (``improve``: the goal).
+        self.review_spec = ""
+        self.review_locked = ""
         self.self_check = self_check
         self.on_iteration = on_iteration
         self.on_phase = on_phase
@@ -218,6 +228,53 @@ class _Run:
             sandbox=self.sandbox,
             sandbox_image=self.sandbox_image,
             security_check=self.security_check,
+        )
+
+    def review_candidate(
+        self, candidate: Candidate, *, final_round: bool
+    ) -> CheckResult | None:
+        """One spec-audit model call on a candidate that passed every automated check.
+
+        Returns a failed ``review`` check carrying the bugs it found, or ``None`` when the
+        reviewer said PASS, could not be understood, or could not be asked (budget, LLM
+        error): a review never fails a run by itself being unavailable. On the last round
+        there is no repair left, so findings are kept as an *advisory* check instead.
+        """
+        assert self.meter is not None
+        self.reviews_done += 1
+        self.phase("reviewing against spec")
+        messages = render_review_messages(
+            {
+                "constraints": self.constraints,
+                "script_name": self.script_name,
+                "spec": self.review_spec,
+                "script": candidate.script,
+                "tests": candidate.tests if candidate.tests.strip() else None,
+                "locked_tests": self.review_locked or None,
+            }
+        )
+        try:
+            reply = self.meter.direct_response(messages).content or ""
+        except (BudgetPoolExhaustedError, LLMError) as exc:
+            self._hint(
+                f"the spec review was skipped: {_error_text(exc).splitlines()[-1]}"
+            )
+            return None
+        self.replies.append(reply)
+        findings = parse_review(reply)
+        if findings is None:
+            self._hint(
+                "the spec review reply was empty or not PASS / a bulleted list; it was ignored"
+            )
+            return None
+        if not findings:
+            return None
+        n = len(findings)
+        output = f"The spec review found {n} concrete problem(s):\n" + "\n".join(
+            f"- {f}" for f in findings
+        )
+        return CheckResult(
+            name="review", passed=final_round, output=output, advisory=final_round
         )
 
     def autofix(self, candidate: Candidate, *, fix_script: bool = True) -> Candidate:
@@ -434,10 +491,16 @@ def has_pytest_tests(source: str) -> bool:
     return False
 
 
+#: Spec-audit passes per run (per stage in a pipeline): bounded so ``review`` cannot loop.
+MAX_REVIEWS = 1
+
+
 def _phase_group(label: str) -> str:
     """The short name of the phase a label belongs to: ``script``, ``tests`` or ``checks``."""
     if label.startswith("running checks"):
         return "checks"
+    if label.startswith("reviewing"):
+        return "review"
     base = label.split(" (")[0]
     if "script" in base or base.startswith("improv"):
         return "script"
@@ -574,6 +637,17 @@ def _step(
     # The baseline's script is the user's original: only the tests written for it are tidied.
     candidate = run.autofix(candidate, fix_script=phase != "baseline")
     report = run.check(candidate)
+    if (
+        run.review
+        and report.passed
+        and phase != "baseline"
+        and run.reviews_done < MAX_REVIEWS
+    ):
+        found = run.review_candidate(
+            candidate, final_round=run.iteration_now >= run.max_iterations
+        )
+        if found is not None:
+            report.checks.append(found)
     return _record(run, history, phase, start, mode, candidate, report), None
 
 
@@ -679,6 +753,8 @@ def _tests_suspect(
             kinds = _pytest_blame(c.output, script_name, tests_name, locked)
             if not kinds or any(k in ("test", "test-lib", "unknown") for k in kinds):
                 return True
+        elif c.name == "review":
+            return True  # the tests may codify the bug the review found
         elif c.name in ("syntax", "ruff", "mypy") and _output_mentions(
             c.output, tests_name
         ):
@@ -843,6 +919,13 @@ _COMMON_DOC = """
             built on first use).
         security_check: Run the ``security`` check (ruff's ``S``/bandit rules) on the script,
             on by default; findings fail the round and are fed back for repair.
+        review: Opt-in spec audit (default off, zero extra calls). When a round passes every
+            automated check, one more model call reads the spec (``improve``: the goal), the
+            script and the tests and lists concrete semantic bugs (kept files deleted, a
+            dry-run that still changes files, ...) or says ``PASS``. Findings become a failed
+            ``review`` check, and the next round repairs both the tests (which may codify the
+            bug) and the script. At most one review per run; on the last round the findings
+            are advisory (the run still passes).
 """
 
 
@@ -869,6 +952,7 @@ def generate(
     sandbox: Literal["none", "docker"] = "none",
     sandbox_image: str | None = None,
     security_check: bool = True,
+    review: bool = False,
 ) -> ForgeResult:
     """Generate a script and its pytest tests from ``spec``, then repair until green.
 
@@ -905,7 +989,9 @@ def generate(
         sandbox=sandbox,
         sandbox_image=sandbox_image,
         security_check=security_check,
+        review=review,
     )
+    run.review_spec = spec
     history: list[Iteration] = []
 
     def first() -> Candidate:
@@ -1008,6 +1094,7 @@ def improve(
     sandbox: Literal["none", "docker"] = "none",
     sandbox_image: str | None = None,
     security_check: bool = True,
+    review: bool = False,
 ) -> ForgeResult:
     """Improve an existing script toward ``goal`` while its tests stay green.
 
@@ -1047,6 +1134,7 @@ def improve(
         sandbox=sandbox,
         sandbox_image=sandbox_image,
         security_check=security_check,
+        review=review,
     )
     locked_name = tests_name or f"test_{module}.py"
     extra_name = extra_tests_name or f"test_{module}_extra.py"
@@ -1063,6 +1151,8 @@ def improve(
     locked_text = _locked_text(locked_files) if locked_files is not None else ""
     history: list[Iteration] = []
     generated_locked: dict[str, str] = {}
+    run.review_spec = goal
+    run.review_locked = locked_text
 
     with run.ambient():
         if locked_files is None:
@@ -1115,6 +1205,7 @@ def improve(
                     assert it.candidate is not None
                     locked_files = {locked_name: it.candidate.tests}
                     locked_text = it.candidate.tests
+                    run.review_locked = locked_text
                     generated_locked = dict(locked_files)
                     break
 

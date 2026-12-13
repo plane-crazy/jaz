@@ -34,6 +34,7 @@ def test_add() -> None:
 
 # One distinctive phrase per task in jaz.forge._prompts.TASKS.
 MARKERS = {
+    "review": "Audit `script` against `spec`",
     "fix_characterization": "change only the tests so they",
     "characterize": "Write a pytest test module that pins down",
     "improve_tests": "NEW tests only",

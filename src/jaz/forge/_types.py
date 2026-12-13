@@ -23,6 +23,7 @@ _WEIGHTS = {
     "ruff": 1,
     "mypy": 1,
     "security": 1,
+    "review": 5,
 }
 _PYTEST_COUNT = re.compile(r"(\d+) (?:failed|error)")
 

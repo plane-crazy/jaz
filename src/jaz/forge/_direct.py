@@ -224,3 +224,35 @@ def looks_local(llm: BaseLLM) -> bool:
     if model.startswith(LOCAL_PREFIXES):
         return True
     return type(llm).__name__ == "SGLangLLM"
+
+
+MAX_REVIEW_FINDINGS = 8
+_BULLET = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+(.*\S)\s*$")
+
+
+def render_review_messages(inputs: Mapping[str, object]) -> list[dict[str, str]]:
+    """The chat messages for the spec-audit step: the review task, then each input."""
+    parts = [_prompts.REVIEW_TASK]
+    for name, value in inputs.items():
+        if value is None:
+            continue
+        text = str(value).rstrip()
+        parts.append(f"## `{name}`\n\n{text if text else '(empty)'}")
+    return [
+        {"role": "system", "content": _prompts.REVIEW_SYSTEM},
+        {"role": "user", "content": "\n\n".join(parts)},
+    ]
+
+
+def parse_review(reply: str) -> list[str] | None:
+    """The bugs a review reply lists: ``[]`` for ``PASS`` / ``NO_ISSUES``, else its bullet
+    points (at most ``MAX_REVIEW_FINDINGS``), or ``None`` when the reply is neither (empty,
+    cut off, or prose with no bullets: it cannot be trusted as a finding)."""
+    lines = [ln for ln in reply.strip().splitlines() if ln.strip()]
+    if not lines:
+        return None
+    first = re.sub(r"[^A-Za-z_ ]", "", lines[0]).strip().upper()
+    if first in ("PASS", "NO_ISSUES", "NO ISSUES"):
+        return []
+    found = [m.group(1) for ln in lines if (m := _BULLET.match(ln))]
+    return found[:MAX_REVIEW_FINDINGS] or None

@@ -112,6 +112,18 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   (with output and reasoning token counts when reported), and the summary hint suggests raising
   `--max-tokens` or using `--reasoning-effort low` instead of blaming the model's size. Other
   finish reasons keep the old message and hint.
+- forge test prompts: the test writers (`write_tests`, `repair_tests`, `improve_tests`) now must take
+  expected values from the spec rather than the script's current output (a test must fail on a
+  spec violation), assert safety invariants (kept/excluded items not deleted, changed or exported
+  into generated cleanup scripts; dry-run/skip/cancel leave files untouched), and use real
+  `tmp_path` directories outside the working directory without monkeypatching away path
+  resolution or error handling. Characterization tests are unchanged.
+- `jaz-forge --review` (`generate`, `improve`, `pipeline`; `review=True` in the API), off by
+  default: once a round passes every automated check, one extra model call audits the script and
+  tests against the spec (the goal for `improve`) for concrete semantic bugs and answers `PASS` or
+  a bulleted list. Findings become a failed `review` check and the next round repairs the tests
+  and the script. At most one review per run (per pipeline stage); on the last round findings are
+  advisory. No review calls without the flag.
 
 ## 0.2.1 — 2026-12-07
 

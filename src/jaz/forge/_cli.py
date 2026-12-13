@@ -318,6 +318,14 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         "a custom image needs python and pytest, and any packages the script uses)",
     )
     p.add_argument(
+        "--review",
+        action="store_true",
+        help="after a round passes every check, ask the model once to audit the script and "
+        "tests against the spec for concrete semantic bugs (kept files deleted, dry-run that "
+        "still changes files, ...); findings are repaired like a failed check. One extra "
+        "model call, at most once per run (per stage in a pipeline)",
+    )
+    p.add_argument(
         "--no-security-check",
         action="store_true",
         help="skip the security check (ruff's S / bandit rules on the script; on by default)",
@@ -424,6 +432,7 @@ def _common_kwargs(
         "sandbox": args.sandbox,
         "sandbox_image": args.sandbox_image,
         "security_check": not args.no_security_check,
+        "review": args.review,
         "on_iteration": _progress(args.quiet, display),
         "on_phase": display.update if display is not None else None,
     }

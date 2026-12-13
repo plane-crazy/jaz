@@ -74,6 +74,21 @@ _TEST_RULES = """
 - Import the script by its module name (the file name in `script_name` without `.py`).
 """.strip()
 
+# For tests that check a spec (not for characterization tests, which pin down what a script does).
+_SPEC_TEST_RULES = """
+- Derive every expected value from `spec`, never from what the script currently does. If the
+  script breaks the spec, write the test the spec demands: it must FAIL on the bug, so the
+  repair step fixes the script.
+- Test the spec's safety rules as well as its happy path. For anything that deletes, modifies,
+  filters, exports a script, or has a skip/cancel/dry-run mode, assert that kept, excluded or
+  skipped items are NOT deleted, changed or listed in generated output (such as a cleanup
+  script), and that dry-run/skip/cancel leaves every file untouched (compare contents before
+  and after).
+- Run the code on real directories under `tmp_path` that are not the working directory; do not
+  `monkeypatch` away path resolution or error handling, so bugs there (such as assuming the
+  current directory) show up.
+""".strip()
+
 TASKS: dict[str, str] = {
     "write_script": f"""
 Write a complete Python script that implements `spec`.
@@ -84,6 +99,7 @@ Write a complete Python script that implements `spec`.
 Write a pytest test module for `script`, which implements `spec`.
 - Test the behavior `spec` asks for, including edge cases and error handling, not the
   implementation's accidents.
+{_SPEC_TEST_RULES}
 {_TEST_RULES}
 """.strip(),
     "repair_script": f"""
@@ -91,7 +107,9 @@ Write a pytest test module for `script`, which implements `spec`.
 happened when the forge ran them (syntax, imports, a smoke run of the script, pytest, and
 lint/type checks when enabled). Fix every failure in `report` by changing the SCRIPT.
 Return the complete corrected script, keeping everything that already worked. If `note` is
-given, read it: it says which attempt you are fixing.
+given, read it: it says which attempt you are fixing. A `review` entry in `report` is an audit
+against `spec` that found a concrete bug in the script: fix it, and treat tests that disagree
+with `spec` as wrong.
 
 {_SCRIPT_RULES}
 """.strip(),
@@ -101,7 +119,10 @@ failure, no tests collected (the module needs `def test_...()` functions), or li
 in the test file. Decide whether the TESTS are wrong (they contradict `spec`, test something
 `spec` does not ask for, depend on the platform, or have errors of their own). If so, return
 the complete corrected test module. If the tests are right, return them unchanged. If `note` is
-given, read it. Never weaken a test just to make it pass.
+given, read it. Never weaken a test just to make it pass. A `review` entry in `report` is an
+audit against `spec`: if a test asserts what the finding calls a bug, rewrite it to assert what
+`spec` requires (it will fail until the script is fixed, which is intended).
+{_SPEC_TEST_RULES}
 {_TEST_RULES}
 """.strip(),
     "improve_script": f"""
@@ -109,7 +130,8 @@ given, read it. Never weaken a test just to make it pass.
 `locked_tests` are tests it must keep passing, unchanged; keep its public functions and
 command-line behavior compatible with them. If `report` is given, it is the result of the
 previous attempt (`script` is that attempt; `extra_tests` are the new tests written for it):
-fix every failure it lists. If `note` is given, read it. Return the complete new script.
+fix every failure it lists (a `review` entry is an audit against `goal` that found a concrete
+bug). If `note` is given, read it. Return the complete new script.
 
 {_SCRIPT_RULES}
 """.strip(),
@@ -118,7 +140,10 @@ fix every failure it lists. If `note` is given, read it. Return the complete new
 whatever you write. Write a pytest module with NEW tests only for what `goal` adds or
 changes. If `goal` adds no new behavior, return just the comment `# no new tests`. If
 `extra_tests` and `report` are given, they are the previous attempt and its result: return
-a corrected module. If `note` is given, read it.
+a corrected module. If `note` is given, read it. A `review` entry in `report` is an audit
+against `goal`: if a test asserts what the finding calls a bug, rewrite it to assert what `goal`
+requires (it will fail until the script is fixed, which is intended).
+{_SPEC_TEST_RULES.replace("`spec`", "`goal`")}
 {_TEST_RULES}
 """.strip(),
     "characterize": f"""
@@ -159,3 +184,26 @@ COACH_NO_RETURN = (
     "forge: you must end a turn with `return <the file text as a str>`; printing does not "
     "return it. Put the whole file in `source = r'''...'''` and `return source`."
 )
+
+REVIEW_SYSTEM = (
+    "You are a meticulous code reviewer who audits a program against its specification. You "
+    "report only concrete bugs, never style."
+)
+
+REVIEW_TASK = """
+Audit `script` against `spec`. Every automated check already passes (syntax, smoke run, the
+tests), so look only for concrete semantic bugs: behavior that violates `spec`, or a test that
+asserts something `spec` does not allow (a test that codifies a bug).
+Check in particular:
+- items that must be kept, excluded or skipped being deleted, modified or listed in generated
+  output (for example a cleanup script that deletes the file it was meant to keep);
+- skip, cancel or dry-run modes that still change files;
+- wrong command-line semantics (defaults, exit codes, flags that do the opposite);
+- error handling that assumes the current working directory or leaves partial changes behind.
+Do not report style, naming, missing nice-to-haves, or anything you are unsure of. Each bug
+needs the function involved, the `spec` requirement it breaks, and an input that triggers it.
+
+Reply in exactly one of these formats, with nothing else:
+- the single word PASS if you find no concrete bug;
+- otherwise one bullet per bug, each line starting with "- ".
+""".strip()

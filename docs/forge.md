@@ -353,7 +353,7 @@ jaz-forge check wordfreq.py --tests test_wordfreq.py
 jaz-forge pipeline specs/ -o wordfreq.py --resume
 ```
 
-Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS` (default 900; `0` = the provider's default), `--reasoning-effort {low,medium,high,off}` (default low: sent as `reasoning_effort` to models that take it, including local OpenAI-compatible servers behind `--api-base`; `off` sends nothing; models that do not reason, such as `gpt-4o`, get a note and the parameter is left out), `--max-tokens N` (default 10000: the longest reply the model may write per request; `0` = the provider's own default; not supported by the Copilot backend, where it is ignored with a note), `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
+Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS` (default 900; `0` = the provider's default), `--reasoning-effort {low,medium,high,off}` (default low: sent as `reasoning_effort` to models that take it, including local OpenAI-compatible servers behind `--api-base`; `off` sends nothing; models that do not reason, such as `gpt-4o`, get a note and the parameter is left out), `--review` (audit the passing script against the spec once, see "Spec review"), `--max-tokens N` (default 10000: the longest reply the model may write per request; `0` = the provider's own default; not supported by the Copilot backend, where it is ignored with a note), `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
 (repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations` (default 10), `--max-turns` (agent mode, default 6),
 `--max-cost`, `--max-calls` (default 30; `0` = unlimited), `--timeout`, `--nosandbox` / `--no-sandbox`, `--sandbox-image IMAGE`, `--no-run`, `--no-lint`, `--no-security-check`, `--strict-lint`, `--typecheck`,
 `--self-check`, `--spec-file FILE`, `--tests-out PATH`, `--write-failed` (by default nothing
@@ -413,6 +413,24 @@ jaz-forge pipeline specs/ -o dupfinder.py --from-stage 02   # redo stage 2 onwar
 
 From Python: `from jaz.forge import pipeline` gives a `PipelineResult` (`.passed`, `.stages`,
 `.files()`); `improve()` accepts `tests={"file.py": source, ...}` to lock several test files.
+
+### Spec review (`--review`)
+
+Passing tests only show the script agrees with its own tests. The test-writing prompts already tell
+the model to take expected values from the spec, to assert the safety rules (kept or excluded
+items are not deleted, modified or exported into a cleanup script; dry-run, skip and cancel leave
+files untouched) and to run against real `tmp_path` directories without monkeypatching away path
+or error handling. `--review` (off by default; library `review=True`) adds one more check: when a
+round passes every automated check, one extra model call reads the spec (for `improve`, the goal),
+the script and the tests, and answers `PASS` or a bulleted list of concrete semantic bugs (spec
+violations, or tests that codify a bug). `PASS` ends the run as usual. Findings become a failed
+`review` check, shown as `reviewing against spec` in the progress line, and the next round repairs
+the tests (which may have codified the bug) and then the script. At most one review runs per
+`generate`/`improve` call (per stage in a `pipeline`), so it cannot loop: the repaired round is
+accepted when the other checks pass. On the last allowed round findings are kept as an advisory
+`review` note and the run still passes. A review that cannot run (call budget used up, LLM
+error) or whose reply is not `PASS` or a bullet list is skipped with a `hint:`. Without `--review`
+there are no review calls.
 
 ### Truncated replies (`finish_reason="length"`)
 
