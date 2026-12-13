@@ -1,4 +1,4 @@
-"""``--reasoning-effort`` (default medium; ``off`` sends nothing)."""
+"""``--reasoning-effort`` (default low; ``off`` sends nothing)."""
 
 from __future__ import annotations
 
@@ -21,9 +21,9 @@ def key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("command", list(COMMANDS))
-def test_default_is_medium_for_every_command(command: str) -> None:
+def test_default_is_low_for_every_command(command: str) -> None:
     args = build_parser().parse_args(COMMANDS[command])
-    assert args.reasoning_effort == "medium" == DEFAULT_REASONING_EFFORT
+    assert args.reasoning_effort == "low" == DEFAULT_REASONING_EFFORT
 
 
 @pytest.mark.parametrize("value", ["low", "medium", "high", "off"])
@@ -124,4 +124,4 @@ def test_cli_passes_default_and_overrides_to_the_backend(
     main([*base, "--no-progress", "--reasoning-effort", "low"])
     main([*base, "--no-progress", "--reasoning-effort", "high"])
     main([*base, "--no-progress", "--reasoning-effort", "off"])
-    assert built == ["medium", "low", "high", "off"]
+    assert built == ["low", "low", "high", "off"]

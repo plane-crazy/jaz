@@ -42,7 +42,7 @@ DEFAULT_LLM_TIMEOUT = 900.0
 #: Longest reply the model may write in one request (``--max-tokens``); ``0`` = provider default.
 DEFAULT_MAX_TOKENS = 10_000
 #: Reasoning effort asked of models that reason (``--reasoning-effort``).
-DEFAULT_REASONING_EFFORT = "medium"
+DEFAULT_REASONING_EFFORT = "low"
 #: Values ``--reasoning-effort`` accepts; ``off`` sends no ``reasoning_effort`` at all.
 REASONING_EFFORTS = ("low", "medium", "high", "off")
 
@@ -227,7 +227,7 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         "--reasoning-effort",
         choices=REASONING_EFFORTS,
         default=DEFAULT_REASONING_EFFORT,
-        help="reasoning effort for models that reason: low, medium, high (default medium), "
+        help="reasoning effort for models that reason: low, medium, high (default low), "
         "or off to send no reasoning_effort at all. Models that do not reason ignore it "
         "(with a note)",
     )
