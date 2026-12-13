@@ -191,14 +191,56 @@ class Meter(BaseLLM):
         *,
         calls_budget: int | None = None,
         cost_budget: float | None = None,
+        shared_with: Meter | None = None,
     ) -> None:
         super().__init__(retry_policy=RetryPolicy(max_retries=0))
         self.inner = inner
-        self.calls = 0
-        self.cost = 0.0
-        self.calls_budget = calls_budget
-        self.cost_budget = cost_budget
+        #: Another backend's meter whose counters and budgets this one shares (a review
+        #: model that differs from the main one still spends the same ``--max-calls``).
+        self.shared_with = shared_with
+        self._calls = 0
+        self._cost = 0.0
+        self._calls_budget = calls_budget
+        self._cost_budget = cost_budget
         self.extra_message_keys = inner.extra_message_keys  # type: ignore[misc]
+
+    @property
+    def calls(self) -> int:
+        return self._calls if self.shared_with is None else self.shared_with.calls
+
+    @calls.setter
+    def calls(self, value: int) -> None:
+        if self.shared_with is None:
+            self._calls = value
+        else:
+            self.shared_with.calls = value
+
+    @property
+    def cost(self) -> float:
+        return self._cost if self.shared_with is None else self.shared_with.cost
+
+    @cost.setter
+    def cost(self, value: float) -> None:
+        if self.shared_with is None:
+            self._cost = value
+        else:
+            self.shared_with.cost = value
+
+    @property
+    def calls_budget(self) -> int | None:
+        return (
+            self._calls_budget
+            if self.shared_with is None
+            else self.shared_with.calls_budget
+        )
+
+    @property
+    def cost_budget(self) -> float | None:
+        return (
+            self._cost_budget
+            if self.shared_with is None
+            else self.shared_with.cost_budget
+        )
 
     def __repr__(self) -> str:
         return f"Meter({self.inner!r})"

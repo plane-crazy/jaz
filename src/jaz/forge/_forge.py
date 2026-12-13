@@ -127,6 +127,8 @@ class _Run:
         sandbox_image: str | None = None,
         security_check: bool = True,
         review: bool | int = False,
+        review_llm: BaseLLM | None = None,
+        review_model_label: str | None = None,
     ) -> None:
         if max_iterations < 1:
             raise ValueError(f"max_iterations must be >= 1, got {max_iterations}")
@@ -170,6 +172,10 @@ class _Run:
                 f">= 1, got {review!r}"
             )
         self.review = bool(review)
+        #: A separate backend for the spec review (``None``: the main model reviews).
+        self.review_llm = review_llm
+        self.review_model_label = review_model_label
+        self.review_meter: Meter | None = None
         #: Spec-audit passes made so far; at most ``MAX_REVIEWS`` per run.
         self.reviews_done = 0
         self.review_passes = (
@@ -181,6 +187,8 @@ class _Run:
         self.review_failed_last = False
         self.review_advisory = False
         self.review_exhausted_noted = False
+        #: Whether a review call was made in the current round.
+        self.review_ran = False
         #: What the review checks the script against: the spec (``improve``: the goal).
         self.review_spec = ""
         self.review_locked = ""
@@ -263,6 +271,19 @@ class _Run:
             security_check=self.security_check,
         )
 
+    def _review_skip_hint(self, exc: BaseException) -> str:
+        text = _error_text(exc).splitlines()[-1]
+        if not self.review_model_label:
+            return f"the spec review was skipped: {text}"
+        hint = f"the spec review by {self.review_model_label} was skipped: {text}"
+        if _REVIEW_MODEL_UNAVAILABLE.search(text):
+            hint += (
+                f". Check that the review model {self.review_model_label} is downloaded and "
+                "loadable at --review-api-base (or --api-base); the result was kept without "
+                "the review"
+            )
+        return hint
+
     def review_candidate(
         self, candidate: Candidate, *, final_round: bool
     ) -> CheckResult | None:
@@ -273,9 +294,13 @@ class _Run:
         error): a review never fails a run by itself being unavailable. On the last round
         there is no repair left, so findings are kept as an *advisory* check instead.
         """
-        assert self.meter is not None
+        assert self.review_meter is not None
         self.reviews_done += 1
-        self.phase("reviewing against spec")
+        self.review_ran = True
+        self.phase(
+            "reviewing against spec"
+            + (f" ({self.review_model_label})" if self.review_model_label else "")
+        )
         messages = render_review_messages(
             {
                 "constraints": self.constraints,
@@ -287,28 +312,21 @@ class _Run:
             }
         )
         try:
-            reply = self.meter.direct_response(messages).content or ""
+            reply = self.review_meter.direct_response(messages).content or ""
         except BudgetPoolExhaustedError as exc:
-            self._hint(
-                f"the spec review was skipped: {_error_text(exc).splitlines()[-1]}"
-            )
+            self._hint(self._review_skip_hint(exc))
             return None
         except LLMError as exc:
             if _transient_bad_request(exc) and not (
-                self.meter and self.meter.exhausted()
+                self.review_meter and self.review_meter.exhausted()
             ):
                 try:  # one retry: the server rejected this one reply, not the request
-                    reply = self.meter.direct_response(messages).content or ""
+                    reply = self.review_meter.direct_response(messages).content or ""
                 except (BudgetPoolExhaustedError, LLMError) as again:
-                    self._hint(
-                        "the spec review was skipped: "
-                        + _error_text(again).splitlines()[-1]
-                    )
+                    self._hint(self._review_skip_hint(again))
                     return None
             else:
-                self._hint(
-                    f"the spec review was skipped: {_error_text(exc).splitlines()[-1]}"
-                )
+                self._hint(self._review_skip_hint(exc))
                 return None
         self.replies.append(reply)
         findings = parse_review(reply)
@@ -405,6 +423,11 @@ class _Run:
         inner = self.llm if self.llm is not None else get_config().llm
         self.meter = Meter(
             inner, calls_budget=self.calls_budget, cost_budget=self.cost_budget
+        )
+        self.review_meter = (
+            Meter(self.review_llm, shared_with=self.meter)
+            if self.review_llm is not None
+            else self.meter
         )
         if self.requested_mode == "auto" and looks_local(inner):
             self.mode_now = "direct"
@@ -638,6 +661,9 @@ def _record(
         replies=run.replies,
     )
     run.replies = []
+    if run.review_ran and run.review_model_label:
+        it.review_model = run.review_model_label
+    run.review_ran = False
     it.phase_times = run.take_phase_times()
     history.append(it)
     if run.on_iteration is not None:
@@ -685,6 +711,13 @@ def _finish(
 #: How many ``BadRequestError`` (HTTP 400) steps in a row are tolerated as transient before
 #: the run stops with ``llm_error``.
 MAX_BAD_REQUESTS = 2
+
+#: A review-model error saying the model itself is missing or could not be loaded.
+_REVIEW_MODEL_UNAVAILABLE = re.compile(
+    r"(?:invalid|unknown|unsupported|no such) model|model .{0,80}(?:not found|does not exist|"
+    r"not loaded|is not supported|could not be loaded|failed to load)|not found",
+    re.IGNORECASE,
+)
 
 _PERMANENT_400 = re.compile(
     r"context (?:length|window|size)|maximum context|too many tokens|exceeds? .{0,40}context|"
@@ -1103,6 +1136,8 @@ def generate(
     sandbox_image: str | None = None,
     security_check: bool = True,
     review: bool | int = False,
+    review_llm: BaseLLM | None = None,
+    review_model_label: str | None = None,
 ) -> ForgeResult:
     """Generate a script and its pytest tests from ``spec``, then repair until green.
 
@@ -1140,6 +1175,8 @@ def generate(
         sandbox_image=sandbox_image,
         security_check=security_check,
         review=review,
+        review_llm=review_llm,
+        review_model_label=review_model_label,
     )
     run.review_spec = spec
     history: list[Iteration] = []
@@ -1245,6 +1282,8 @@ def improve(
     sandbox_image: str | None = None,
     security_check: bool = True,
     review: bool | int = False,
+    review_llm: BaseLLM | None = None,
+    review_model_label: str | None = None,
 ) -> ForgeResult:
     """Improve an existing script toward ``goal`` while its tests stay green.
 
@@ -1285,6 +1324,8 @@ def improve(
         sandbox_image=sandbox_image,
         security_check=security_check,
         review=review,
+        review_llm=review_llm,
+        review_model_label=review_model_label,
     )
     locked_name = tests_name or f"test_{module}.py"
     extra_name = extra_tests_name or f"test_{module}_extra.py"

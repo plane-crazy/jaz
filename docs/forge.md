@@ -440,6 +440,56 @@ unambiguous. Every review call counts against `--max-calls`. On the last allowed
 error) or whose reply is not `PASS` or a bullet list is skipped with a `hint:`. Without `--review`
 there are no review calls.
 
+#### A separate review model (`--review-model`)
+
+`--review-model MODEL` sends the review calls to another model, and `--review-api-base URL` to
+another OpenAI-compatible endpoint (default: the same endpoint as `--api-base`). Both work with
+`generate`, `improve` and `pipeline`. The Python API takes a ready backend instead:
+`review_llm=` plus an optional `review_model_label=` that names it in the output. Without these
+flags the main model reviews, as before.
+
+- `--review-api-base` without `--review-model` is allowed and means the same model at another
+  endpoint (for example a second LM Studio on another machine).
+- The reviewer is built like the main backend: same `--llm-timeout` and `--max-tokens`, and the
+  same key rules. It uses `--api-key` if given, else the provider's environment variable or stored
+  key, else the placeholder key when a custom endpoint is used and no real key exists. There is no
+  separate review API key flag.
+- `--reasoning-effort` is meant for the main model. A different review model gets no
+  `reasoning_effort` unless you set `--review-reasoning-effort {low,medium,high,off}`. When the
+  reviewer is the main model (only the endpoint differs), it keeps `--reasoning-effort`.
+- Review calls go through the same call meter, so they count against `--max-calls` / `--max-cost`.
+- If the review model is missing or cannot be loaded (for example a 400 or 404 "model not
+  found"), the review is skipped like any other review error: the run keeps its result and the
+  summary gets `hint: the spec review by <review model> was skipped: ...`, naming the model.
+  Permanent model errors are not retried.
+- Which model did each review is shown in the progress line (`reviewing against spec (<model>)`)
+  and in the summary (`[reviewed by <model>]`), and saved as `review_model` on that iteration in
+  `--history-dir`'s `history.json`. These flags are not part of pipeline checkpoints, so
+  `--resume` is not affected by them.
+
+**LM Studio with one model at a time.** When the GPU fits only one model, LM Studio can swap
+models by itself: a request that names a model that is not loaded makes it load that model. In
+LM Studio's Developer tab, under Server Settings, the docs list these switches: *Just in Time
+Model Loading* (load models at request time), *Only Keep Last JIT Loaded Model* (the docs also
+call this Auto-Evict: a newly JIT-loaded model first unloads the previous JIT-loaded model, so at
+most one JIT-loaded model stays in memory; models loaded by hand are not affected), and *Auto
+Unload Unused JIT Models* (idle unload). Keep the first two on, and do not load either model by
+hand, because a manually loaded model is not evicted. Then:
+
+```powershell
+jaz-forge generate spec.md --model openai/openai/gpt-oss-20b --api-base http://localhost:1234/v1 `
+  --mode direct --review --review-model openai/devstral-small
+```
+
+(Use the model ids LM Studio shows for your downloaded models.) Each review pass swaps models
+twice: once to load the review model for the review, and once to load the main model again for
+the next repair or the next round. The first request after a swap waits for the model to load.
+Each LLM request may take up to `--llm-timeout` seconds (default 900; `0` uses the provider's
+own default), which normally covers a local model load. If a large model loads slowly, raise
+`--llm-timeout`. A swap that fails is handled as a skipped review (see above) or, on a main
+step, like any other LLM error.
+
+
 ### Rejected requests (HTTP 400)
 
 A `BadRequestError` used to end the run with `llm_error`. Some local servers reject one bad reply

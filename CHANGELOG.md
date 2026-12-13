@@ -7,6 +7,18 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 
 ### Added
 
+- `jaz-forge --review-model MODEL`, `--review-api-base URL` and
+  `--review-reasoning-effort {low,medium,high,off}` (`generate`, `improve`, `pipeline`; API
+  `review_llm=` and `review_model_label=`): run the `--review` spec audit on another model or
+  endpoint, for example a second model served by the same LM Studio, which swaps models on
+  demand with just-in-time loading. Defaults keep the old behavior (the main model reviews).
+  `--review-api-base` alone means the same model at another endpoint. A different review model
+  gets no `reasoning_effort` unless `--review-reasoning-effort` is given; `--max-tokens`,
+  `--llm-timeout` and the key handling are shared with the main model. Review calls still count
+  against `--max-calls`. A missing or unloadable review model skips the review with a `hint:`
+  that names it. The reviewing model is shown in the progress line and summary and saved as
+  `review_model` in `--history-dir`. Pipeline checkpoints and `--resume` are unaffected.
+
 - **`jaz.forge` and the `jaz-forge` command**: generate a complete Python script and its
   pytest tests from a spec, run them in a temporary directory (syntax, allowed imports,
   smoke run, pytest, ruff/mypy when installed) and repair from the failures until green or

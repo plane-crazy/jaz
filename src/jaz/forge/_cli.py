@@ -117,6 +117,34 @@ def _reasoning_effort_problem(model: str, effort: str) -> str | None:
     return None
 
 
+def _reviewer_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    """``review_llm`` / ``review_model_label`` for a separate review model, else ``{}``."""
+    if not (args.review_model or args.review_api_base or args.review_reasoning_effort):
+        return {}
+    if not args.review:
+        print(
+            "note: --review-model / --review-api-base / --review-reasoning-effort only "
+            "apply with --review; ignored",
+            file=sys.stderr,
+        )
+        return {}
+    main_model = args.model or os.environ.get("JAZ_FORGE_MODEL")
+    model = args.review_model or main_model
+    api_base = args.review_api_base or args.api_base
+    effort = args.review_reasoning_effort
+    if effort is None:
+        # --reasoning-effort is tuned for the main model (gpt-oss / Harmony); a different
+        # reviewer gets no reasoning_effort unless one is asked for explicitly.
+        effort = args.reasoning_effort if model == main_model else "off"
+    llm = _build_llm(
+        model, api_base, args.llm_timeout, args.api_key, args.max_tokens, effort
+    )
+    label = model
+    if args.review_api_base and args.review_api_base != args.api_base:
+        label = f"{model} @ {args.review_api_base}"
+    return {"review_llm": llm, "review_model_label": label}
+
+
 def _build_llm(
     model: str | None,
     api_base: str | None,
@@ -394,6 +422,25 @@ def _add_common(p: argparse.ArgumentParser) -> None:
         "left as the positional",
     )
     p.add_argument(
+        "--review-model",
+        metavar="MODEL",
+        help="model that does the --review spec audit, if different from --model (e.g. "
+        "another model served by the same LM Studio). Default: --model",
+    )
+    p.add_argument(
+        "--review-api-base",
+        metavar="URL",
+        help="OpenAI-compatible endpoint of --review-model (default: --api-base). Without "
+        "--review-model it means the same model at another endpoint",
+    )
+    p.add_argument(
+        "--review-reasoning-effort",
+        choices=REASONING_EFFORTS,
+        default=None,
+        help="reasoning_effort sent to the review model. Default: --reasoning-effort when "
+        "the reviewer is the main model, none when it is a different model",
+    )
+    p.add_argument(
         "--no-security-check",
         action="store_true",
         help="skip the security check (ruff's S / bandit rules on the script; on by default)",
@@ -501,6 +548,7 @@ def _common_kwargs(
         "sandbox_image": args.sandbox_image,
         "security_check": not args.no_security_check,
         "review": args.review if args.review is not None else False,
+        **_reviewer_kwargs(args),
         "on_iteration": _progress(args.quiet, display),
         "on_phase": display.update if display is not None else None,
     }

@@ -257,6 +257,9 @@ class Iteration:
     #: Seconds spent in each phase of this round, in order, as ``(short name, seconds)``:
     #: ``("script", 14.2)``, ``("tests", 18.0)``, ``("checks", 0.6)``. Empty when unknown.
     phase_times: list[tuple[str, float]] = field(default_factory=list)
+    #: Which model did this round's spec review (a label such as the model id), when a
+    #: separate review model was used; ``None`` otherwise.
+    review_model: str | None = None
 
     @property
     def passed(self) -> bool:
@@ -330,6 +333,7 @@ class ForgeResult:
                 outcome = "failed: " + ", ".join(c.name for c in it.report.failed)
             lines.append(
                 f"  #{it.index} {it.phase} [{it.mode}]: {outcome} ({it.timing()})"
+                + (f" [reviewed by {it.review_model}]" if it.review_model else "")
             )
         if self.error:
             lines.append(f"error: {self.error}")
