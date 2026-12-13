@@ -305,7 +305,7 @@ print(report.passed, report)
 ```
 
 `generate` / `improve` options: `llm`, `mode` (`"auto"` | `"agent"` | `"direct"`),
-`max_iterations`, `max_agent_turns` (agent mode, per step, default 6), `cost_budget`, `calls_budget` (default 30 LLM calls), `timeout`, `run_script`, `lint` (ruff, on by
+`max_iterations`, `max_agent_turns` (agent mode, per step, default 10), `cost_budget`, `calls_budget` (default 30 LLM calls), `timeout`, `run_script`, `lint` (ruff, on by
 default when installed), `typecheck` (mypy, off by default), `python` (interpreter for the
 checks; it needs pytest), `self_check` (give the agent a `run_checks(script, tests)` tool so
 it can test inside its own step before returning) and `on_iteration` (a progress callback).
@@ -353,8 +353,8 @@ jaz-forge check wordfreq.py --tests test_wordfreq.py
 jaz-forge pipeline specs/ -o wordfreq.py --resume
 ```
 
-Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS` (default 900; `0` = the provider's default), `--reasoning-effort {low,medium,high,off}` (default low: sent as `reasoning_effort` to models that take it, including local OpenAI-compatible servers behind `--api-base`; `off` sends nothing; models that do not reason, such as `gpt-4o`, get a note and the parameter is left out), `--review` (audit the passing script against the spec once, see "Spec review"), `--max-tokens N` (default 10000: the longest reply the model may write per request; `0` = the provider's own default; not supported by the Copilot backend, where it is ignored with a note), `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
-(repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations` (default 10), `--max-turns N` / `--repl-iterations N` (agent mode, default 6: REPL turns per model step, `0` = unlimited; no effect in `--mode direct`; each turn counts against `--max-calls`. Raise it, e.g. to 12, when a local model keeps ending steps with `No return value after 6 REPL iterations`),
+Useful flags: `--mode {auto,agent,direct}`, `--llm-timeout SECONDS` (default 900; `0` = the provider's default), `--reasoning-effort {low,medium,high,off}` (default low: sent as `reasoning_effort` to models that take it, including local OpenAI-compatible servers behind `--api-base`; `off` sends nothing; models that do not reason, such as `gpt-4o`, get a note and the parameter is left out), `--review [N]` (audit the passing script against the spec, bare `--review` = 1 pass, `--review N` = up to N passes; see "Spec review"), `--max-tokens N` (default 10000: the longest reply the model may write per request; `0` = the provider's own default; not supported by the Copilot backend, where it is ignored with a note), `--api-key KEY`, `--allow-dep DIST` (repeatable) or `--stdlib-only`, `--run-arg ARG`
+(repeatable, explicit smoke-run arguments; default `--help` for argparse scripts), `--notes "..."`, `--max-iterations` (default 10), `--max-turns N` / `--repl-iterations N` (agent mode, default 10: REPL turns per model step, `0` = unlimited; no effect in `--mode direct`; each turn counts against `--max-calls`. Raise it further when a local model keeps ending steps with `No return value after 6 REPL iterations`),
 `--max-cost`, `--max-calls` (default 30; `0` = unlimited), `--timeout`, `--nosandbox` / `--no-sandbox`, `--sandbox-image IMAGE`, `--no-run`, `--no-lint`, `--no-security-check`, `--strict-lint`, `--typecheck`,
 `--self-check`, `--spec-file FILE`, `--tests-out PATH`, `--write-failed` (by default nothing
 is written unless every check passed), `--goal-file FILE` (read the `improve` goal from a
@@ -420,14 +420,22 @@ Passing tests only show the script agrees with its own tests. The test-writing p
 the model to take expected values from the spec, to assert the safety rules (kept or excluded
 items are not deleted, modified or exported into a cleanup script; dry-run, skip and cancel leave
 files untouched) and to run against real `tmp_path` directories without monkeypatching away path
-or error handling. `--review` (off by default; library `review=True`) adds one more check: when a
+or error handling. `--review` (off by default; library `review=True`, or `review=N` for up to N passes) adds one more check: when a
 round passes every automated check, one extra model call reads the spec (for `improve`, the goal),
 the script and the tests, and answers `PASS` or a bulleted list of concrete semantic bugs (spec
 violations, or tests that codify a bug). `PASS` ends the run as usual. Findings become a failed
 `review` check, shown as `reviewing against spec` in the progress line, and the next round repairs
-the tests (which may have codified the bug) and then the script. At most one review runs per
-`generate`/`improve` call (per stage in a `pipeline`), so it cannot loop: the repaired round is
-accepted when the other checks pass. On the last allowed round findings are kept as an advisory
+the tests (which may have codified the bug) and then the script. The optional count sets how many review passes a
+`generate`/`improve` call (each stage in a `pipeline`) may make: bare `--review` is 1 pass,
+`--review 3` or `--review=3` is up to 3 (the count must be a whole number of at least 1). A pass that
+finds bugs sends the candidate back for repair; once the automated checks pass again, the next
+pass reviews that new version, until a review says `PASS` or the passes are used up. When they
+are used up and the last review found bugs, the repaired round is accepted when the automated
+checks pass, and the summary gets `hint: the N review pass(es) were used up and the last review
+found bugs; the final version ... was not reviewed again (raise the --review count ...)`. A word
+that follows a bare `--review` and is not a number stays a positional argument, so
+`jaz-forge pipeline --review specs/dupfinder -o out.py` works; `--review=N` is always
+unambiguous. Every review call counts against `--max-calls`. On the last allowed round findings are kept as an advisory
 `review` note and the run still passes. A review that cannot run (call budget used up, LLM
 error) or whose reply is not `PASS` or a bullet list is skipped with a `hint:`. Without `--review`
 there are no review calls.

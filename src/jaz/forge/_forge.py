@@ -83,7 +83,7 @@ Mode = Literal["auto", "agent", "direct"]
 
 #: Default per-step agent turn cap. A step that goes right takes 1-2 turns (the model returns
 #: the file at once); on a slow local model each wasted turn costs minutes, so 6 is generous.
-DEFAULT_MAX_AGENT_TURNS = 6
+DEFAULT_MAX_AGENT_TURNS = 10
 
 #: Default LLM-call budget for a whole run (``calls_budget``); ``None`` = unlimited.
 DEFAULT_MAX_CALLS = 30
@@ -94,6 +94,10 @@ _AGENT_HINT = (
     'never returned a value); if a step ran out of REPL turns ("No return value after N '
     'REPL iterations"), --max-turns/--repl-iterations N raises that limit'
 )
+
+
+#: Spec-audit passes per run (per stage in a pipeline): bounded so ``review`` cannot loop.
+MAX_REVIEWS = 1
 
 
 class _Run:
@@ -122,7 +126,7 @@ class _Run:
         sandbox: Literal["none", "docker"] = "none",
         sandbox_image: str | None = None,
         security_check: bool = True,
-        review: bool = False,
+        review: bool | int = False,
     ) -> None:
         if max_iterations < 1:
             raise ValueError(f"max_iterations must be >= 1, got {max_iterations}")
@@ -160,9 +164,23 @@ class _Run:
         self.sandbox = sandbox
         self.sandbox_image = sandbox_image
         self.security_check = security_check
-        self.review = review
+        if not isinstance(review, bool) and (not isinstance(review, int) or review < 1):
+            raise ValueError(
+                "review must be False (off), True (one pass) or a whole number of passes "
+                f">= 1, got {review!r}"
+            )
+        self.review = bool(review)
         #: Spec-audit passes made so far; at most ``MAX_REVIEWS`` per run.
         self.reviews_done = 0
+        self.review_passes = (
+            review
+            if isinstance(review, int) and not isinstance(review, bool)
+            else MAX_REVIEWS
+        )
+        #: Whether the last review that ran reported bugs and no later review cleared them.
+        self.review_failed_last = False
+        self.review_advisory = False
+        self.review_exhausted_noted = False
         #: What the review checks the script against: the spec (``improve``: the goal).
         self.review_spec = ""
         self.review_locked = ""
@@ -300,11 +318,15 @@ class _Run:
             )
             return None
         if not findings:
+            self.review_failed_last = False
             return None
+        self.review_failed_last = True
         n = len(findings)
         output = f"The spec review found {n} concrete problem(s):\n" + "\n".join(
             f"- {f}" for f in findings
         )
+        if final_round:
+            self.review_advisory = True
         return CheckResult(
             name="review", passed=final_round, output=output, advisory=final_round
         )
@@ -544,10 +566,6 @@ def has_pytest_tests(source: str) -> bool:
     return False
 
 
-#: Spec-audit passes per run (per stage in a pipeline): bounded so ``review`` cannot loop.
-MAX_REVIEWS = 1
-
-
 def _phase_group(label: str) -> str:
     """The short name of the phase a label belongs to: ``script``, ``tests`` or ``checks``."""
     if label.startswith("running checks"):
@@ -742,13 +760,32 @@ def _step(
         run.review
         and report.passed
         and phase != "baseline"
-        and run.reviews_done < MAX_REVIEWS
+        and run.reviews_done < run.review_passes
     ):
+        # A pass that found bugs sends the candidate back for repair; once the automated
+        # checks pass again, the next pass reviews that new version, until a review says
+        # PASS or the passes are used up.
         found = run.review_candidate(
             candidate, final_round=run.iteration_now >= run.max_iterations
         )
         if found is not None:
             report.checks.append(found)
+    elif (
+        run.review
+        and report.passed
+        and phase != "baseline"
+        and run.review_failed_last
+        and not run.review_advisory
+        and not run.review_exhausted_noted
+    ):
+        # The passes are used up and the last review had found bugs: this version was not
+        # reviewed again. Say so instead of passing silently.
+        run.review_exhausted_noted = True
+        run._hint(
+            f"the {run.review_passes} review pass(es) were used up and the last review "
+            "found bugs; the final version passed the automated checks but was not "
+            "reviewed again (raise the --review count to review it)"
+        )
     return _record(run, history, phase, start, mode, candidate, report), None
 
 
@@ -1033,6 +1070,12 @@ _COMMON_DOC = """
             ``review`` check, and the next round repairs both the tests (which may codify the
             bug) and the script. At most one review per run; on the last round the findings
             are advisory (the run still passes).
+        review: Opt-in spec-audit passes: ``False`` (default) is off, ``True`` is one pass, and
+            a whole number ``N >= 1`` is up to ``N`` passes. A pass that finds bugs sends the
+            candidate back for repair, and the next pass reviews the repaired version once the
+            automated checks pass again, until a review says ``PASS`` or the passes are used
+            up. When they are used up and the last review found bugs, the run still passes on
+            the automated checks, with a hint saying the final version was not reviewed again.
 """
 
 
@@ -1059,7 +1102,7 @@ def generate(
     sandbox: Literal["none", "docker"] = "none",
     sandbox_image: str | None = None,
     security_check: bool = True,
-    review: bool = False,
+    review: bool | int = False,
 ) -> ForgeResult:
     """Generate a script and its pytest tests from ``spec``, then repair until green.
 
@@ -1201,7 +1244,7 @@ def improve(
     sandbox: Literal["none", "docker"] = "none",
     sandbox_image: str | None = None,
     security_check: bool = True,
-    review: bool = False,
+    review: bool | int = False,
 ) -> ForgeResult:
     """Improve an existing script toward ``goal`` while its tests stay green.
 

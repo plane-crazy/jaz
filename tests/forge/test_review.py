@@ -265,8 +265,8 @@ COMMANDS = {
 @pytest.mark.parametrize("command", list(COMMANDS))
 def test_review_flag_defaults_to_false(command: str) -> None:
     p = build_parser()
-    assert p.parse_args(COMMANDS[command]).review is False
-    assert p.parse_args([*COMMANDS[command], "--review"]).review is True
+    assert p.parse_args(COMMANDS[command]).review is None  # off
+    assert p.parse_args([*COMMANDS[command], "--review"]).review == 1
 
 
 @pytest.fixture
@@ -306,7 +306,7 @@ def test_cli_passes_review_to_the_library(command: str, seen, tmp_path) -> None:
     main([*argv, "--no-progress"])
     assert seen["review"] is False
     main([*argv, "--no-progress", "--review"])
-    assert seen["review"] is True
+    assert seen["review"] == 1
 
 
 def test_pipeline_passes_review_to_every_stage(

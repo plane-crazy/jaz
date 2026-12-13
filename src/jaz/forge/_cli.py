@@ -172,6 +172,44 @@ def _build_llm(
     return LiteLLM(model=model, **params)
 
 
+def _split_review_count(argv: list[str]) -> list[str]:
+    """Let ``--review`` be followed by a positional argument.
+
+    ``--review`` takes an optional count (``nargs="?"``), and argparse would swallow the next
+    word as that count: ``pipeline --review specs`` would fail on ``specs``. When the word
+    after a bare ``--review`` is not a whole number, rewrite it as ``--review=1`` so the word
+    stays a positional. A number (even a bad one such as ``0``) is still the count, and
+    ``--review=N`` is untouched.
+    """
+    out: list[str] = []
+    for i, arg in enumerate(argv):
+        if arg == "--review" and i + 1 < len(argv):
+            nxt = argv[i + 1]
+            try:
+                int(nxt)
+            except ValueError:
+                if not nxt.startswith("-"):
+                    out.extend(["--review", "1"])
+                    continue
+        out.append(arg)
+    return out
+
+
+def _passes_arg(text: str) -> int:
+    """The optional count of ``--review``: a whole number, at least 1."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"--review count must be a whole number, got {text!r}"
+        ) from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(
+            f"--review count must be at least 1, got {value}"
+        )
+    return value
+
+
 def _turns_arg(text: str) -> int:
     """``--max-turns`` / ``--repl-iterations``: a whole number, 0 or more (0 = unlimited)."""
     try:
@@ -341,11 +379,19 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--review",
-        action="store_true",
-        help="after a round passes every check, ask the model once to audit the script and "
+        nargs="?",
+        const=1,
+        default=None,
+        type=_passes_arg,
+        metavar="N",
+        help="after a round passes every check, ask the model to audit the script and "
         "tests against the spec for concrete semantic bugs (kept files deleted, dry-run that "
-        "still changes files, ...); findings are repaired like a failed check. One extra "
-        "model call, at most once per run (per stage in a pipeline)",
+        "still changes files, ...); findings are repaired like a failed check. Bare --review "
+        "is 1 pass, --review N (or --review=N) up to N passes. After a review finds bugs and "
+        "the repair passes the automated checks again, the next pass reviews that new "
+        "version, until a review passes or the passes are used up. --review may come before "
+        "the positional arguments: a word after a bare --review that is not a number is "
+        "left as the positional",
     )
     p.add_argument(
         "--no-security-check",
@@ -454,7 +500,7 @@ def _common_kwargs(
         "sandbox": args.sandbox,
         "sandbox_image": args.sandbox_image,
         "security_check": not args.no_security_check,
-        "review": args.review,
+        "review": args.review if args.review is not None else False,
         "on_iteration": _progress(args.quiet, display),
         "on_phase": display.update if display is not None else None,
     }
@@ -809,5 +855,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None, *, llm: BaseLLM | None = None) -> int:
     """Entry point. ``llm`` overrides ``--model`` (used by tests to pass a mock)."""
-    args = build_parser().parse_args(argv)
+    args = build_parser().parse_args(
+        None if argv is None else _split_review_count(list(argv))
+    )
     return args.func(args, llm)

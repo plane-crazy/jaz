@@ -19,7 +19,7 @@ COMMANDS = {
 @pytest.mark.parametrize("command", list(COMMANDS))
 def test_default_is_unchanged_and_both_names_work(command: str) -> None:
     p = build_parser()
-    assert p.parse_args(COMMANDS[command]).max_turns == 6 == DEFAULT_MAX_AGENT_TURNS
+    assert p.parse_args(COMMANDS[command]).max_turns == 10 == DEFAULT_MAX_AGENT_TURNS
     assert p.parse_args([*COMMANDS[command], "--repl-iterations", "12"]).max_turns == 12
     assert p.parse_args([*COMMANDS[command], "--max-turns", "9"]).max_turns == 9
     assert p.parse_args([*COMMANDS[command], "--repl-iterations", "0"]).max_turns == 0
@@ -83,7 +83,7 @@ def test_cli_passes_the_limit_to_the_library(command: str, seen, tmp_path) -> No
         "pipeline": ["pipeline", str(tmp_path / "specs"), "-o", str(tmp_path / "p.py")],
     }[command]
     main([*argv, "--no-progress"])
-    assert seen["max_agent_turns"] == 6
+    assert seen["max_agent_turns"] == 10
     main([*argv, "--no-progress", "--repl-iterations", "12"])
     assert seen["max_agent_turns"] == 12
     main([*argv, "--no-progress", "--repl-iterations", "0"])

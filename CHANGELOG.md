@@ -148,6 +148,15 @@ All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
   path of `--mode auto`), no effect in `--mode direct`. Each turn is an LLM call and counts
   against `--max-calls`. The agent-REPL hint now mentions the flag. The Python API's
   `max_agent_turns` now rejects values below 1 (use `None` for no cap).
+- `jaz-forge --review [N]` (`generate`, `improve`, `pipeline`): bare `--review` is one spec-review
+  pass as before, `--review N` / `--review=N` allows up to N passes (whole number, at least 1,
+  else exit 2). After a review finds bugs and the repair passes the automated checks again, the
+  next pass reviews the new version, until a review says `PASS` or the passes are used up. Then
+  the run still passes on the automated checks, with a hint that the final version was not
+  reviewed again. A non-numeric word after a bare `--review` stays a positional argument. The
+  Python API takes `review=True` (one pass) or `review=N`; `False` is off.
+- The default of `--max-turns` / `--repl-iterations` (`DEFAULT_MAX_AGENT_TURNS`, and the API's
+  `max_agent_turns`) is 10 (was 6).
 
 ## 0.2.1 — 2026-12-07
 

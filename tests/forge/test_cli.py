@@ -159,4 +159,4 @@ def test_default_max_turns_is_small():
     from jaz.forge._cli import build_parser
 
     args = build_parser().parse_args(["generate", "x"])
-    assert args.max_turns == 6 and args.mode == "auto"
+    assert args.max_turns == 10 and args.mode == "auto"
