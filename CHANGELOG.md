@@ -3,6 +3,189 @@
 All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 (`jaz-lang`); the import name is `jaz`.
 
+## Unreleased (fork: plane-crazy/jaz)
+
+### Added
+
+- **jaz-forge agent mode hardening** (from a failed gpt-oss-20b run: refusals, a 20-iteration
+  S103 loop, wasted REPL turns, an opaque budget error):
+  - Repairs and improvements edit the file already bound in the REPL (`script` / `tests`) with
+    `str.replace` instead of retyping it; prompts forbid fences, prose, apologies and doubled
+    backslashes. New coach messages for fences, apologies, unclosed `'''` and give-up `raise`s;
+    a step that gives up is retried once with a nudge; stub replies are rejected.
+  - `os.chmod` masks with group-execute/others-write bits are narrowed (`0o755` to `0o744`)
+    before the security check; security findings carry a concrete fix; a repair whose only
+    failure is a security finding gets a targeted note, escalated after three identical
+    failures. Secure-coding rules mention chmod.
+  - Budgets: the error now reads `stage LLM-call budget of N used up: X calls were used before
+    this step ...`; `ForgeResult` gains `calls_used`, `calls_budget`, `calls_wasted` and the
+    summary an `LLM calls:` line; a `hint:` explains that `--max-calls` is per stage; `jaz-forge`
+    warns when `--max-calls` cannot cover `--max-iterations x 2 x --repl-iterations`. Help texts
+    for `--max-calls` and `--max-iterations` say so.
+
+- `jaz-forge --review-model MODEL`, `--review-api-base URL` and
+  `--review-reasoning-effort {low,medium,high,off}` (`generate`, `improve`, `pipeline`; API
+  `review_llm=` and `review_model_label=`): run the `--review` spec audit on another model or
+  endpoint, for example a second model served by the same LM Studio, which swaps models on
+  demand with just-in-time loading. Defaults keep the old behavior (the main model reviews).
+  `--review-api-base` alone means the same model at another endpoint. A different review model
+  gets no `reasoning_effort` unless `--review-reasoning-effort` is given; `--max-tokens`,
+  `--llm-timeout` and the key handling are shared with the main model. Review calls still count
+  against `--max-calls`. A missing or unloadable review model skips the review with a `hint:`
+  that names it. The reviewing model is shown in the progress line and summary and saved as
+  `review_model` in `--history-dir`. Pipeline checkpoints and `--resume` are unaffected.
+
+- **`jaz.forge` and the `jaz-forge` command**: generate a complete Python script and its
+  pytest tests from a spec, run them in a temporary directory (syntax, allowed imports,
+  smoke run, pytest, ruff/mypy when installed) and repair from the failures until green or
+  a limit is hit; `improve` refactors or extends a script while its locked tests stay
+  green. Built on `invoke`, `ReturnType`, `scope`, `BudgetPool` and `IterationLimit`. See
+  `docs/forge.md`. Generated code runs locally in a subprocess — not a security sandbox.
+- `jaz-forge --mode {auto,agent,direct}`: `direct` asks for each file in a fenced block with a
+  plain chat completion (small/local models); `auto` picks it for local backends or after the
+  agent REPL fails a step. Agent steps now return plain strings, are told not to import,
+  compile or `raise` in the REPL, get corrective feedback for those errors, and default to 6
+  turns per step; REPL `SyntaxWarning`s are captured, not printed.
+- `LiteLLM` merges consecutive same-role messages before sending (`normalize_messages=True` by
+  default), so strict chat templates such as Mistral's on LM Studio accept the agent's first
+  turn, which has two `user` messages.
+- `jaz-forge --api-key KEY`; with `--api-base` and no key on the command line, in the
+  environment or in the `/login` store, a placeholder key is sent so local servers work.
+- forge: the default `max_iterations` / `--max-iterations` is 10 (was 5).
+- `jaz-forge` shows a live ASCII progress line (spinner, iteration, current step, timer) on a
+  terminal, and plain phase lines when `stderr` is not one; `--no-progress` turns it off.
+  `generate` / `improve` take `on_phase=` for the same events.
+- forge: the smoke run uses `--help` for argparse scripts (or `--run-arg`) and reports the
+  command, exit code and stderr; ruff is advisory unless `--strict-lint`; repairs start from
+  the best-scoring candidate and a failed run returns that one; clearer `imports` messages;
+  raw replies saved with `--history-dir`.
+- `jaz-forge improve --goal-file FILE`: read the improvement goal from a text/Markdown file,
+  mirroring `generate --spec-file`. Giving both `--goal` and `--goal-file`, or an empty or
+  unreadable `--goal-file`, is an error.
+- `docs/spec-template.md`: a reusable spec template for new scripts (purpose, CLI, behavior,
+  output and exit codes, dependencies, edge cases, required tests).
+- `jaz-forge` reliability: safe `ruff check --fix` (unused/unsorted imports) is applied to
+  the model's own files before each round is judged (never to locked tests or the original
+  script); test repair also triggers on test-file lint/type errors and on the same pytest
+  failure twice in a row, and an empty test file is a clear pytest failure; pytest runs with
+  `--tb=short` and check output is capped at 6,000 characters keeping head and tail
+  (the pytest summary is always kept); test prompts ask for `tmp_path`/`pathlib` paths so
+  tests pass on Windows and Linux.
+- forge prompts: test-writing rules ask for negative, boundary and filter-exclusion
+  fixtures that genuinely exercise the branch under test rather than passing trivially.
+- Guard for test repair: if a test-repair step (`repair_tests`, `fix_characterization`, or the
+  repair of `improve`'s new tests) returns a file with no `test_*` functions, for example the
+  script pasted by mistake, while the previous test file had tests, the previous tests are
+  kept instead of being overwritten (pytest would otherwise collect 0 tests). A previous test
+  file that had no tests can still be replaced, and `# no new tests` stays allowed for
+  `improve`'s extra tests. A hint records when the guard fired.
+- `jaz-forge` defaults: `--max-calls` is now 30 (was unlimited; `--max-calls 0` restores
+  unlimited) and `--llm-timeout` is now 900 seconds (was the provider's default; `--llm-timeout
+  0` restores it). `--max-iterations` stays 10. In the Python API `calls_budget` now defaults
+  to 30 (`None` = unlimited); the LLM request timeout is a property of the backend you pass.
+- Docker sandbox: the smoke run and pytest of one iteration now share **one** ephemeral
+  container (started detached, run with `docker exec`, removed with `docker rm -f` afterwards,
+  including on failure, timeout or Ctrl+C) instead of one container each. `/tmp` is cleared
+  between the two, and a timed-out check gets the container replaced before the next one.
+- **Security check for generated scripts, on by default.** `run_checks` gains a `security`
+  check: ruff's bandit rules on the script only (`--select S --ignore S110,S112,S404,S603`), so
+  `shell=True`, `os.system`, `eval`/`exec`/`pickle`, hardcoded secrets, weak hashes, unsafe
+  temp paths and similar fail the round and are fed back for script repair.
+  `--no-security-check` / `security_check=False` turn it off. The script prompts and
+  `docs/spec-template.md` carry secure-coding rules.
+- **Docker sandbox for `jaz-forge`, on by default.** The smoke run and pytest (the only steps
+  that execute generated code) run in a throwaway `--network=none`, read-only, capability-less
+  container (`--memory=1g --cpus=2 --pids-limit=256`, workspace mounted `:ro`); `syntax`,
+  `imports`, `ruff` and `mypy` stay on the host. `--nosandbox` / `--no-sandbox` restore the
+  local-subprocess behaviour and its warning; `--sandbox-image IMAGE` picks the image (default
+  `jaz-forge-sandbox:py312`, built once from `python:3.12-slim` + pytest). Docker is checked
+  before any model call, with a clear error if it is missing or stopped. The Python API is
+  unchanged by default (`sandbox="none"`); pass `sandbox="docker"` to opt in. See
+  `docs/forge.md`.
+- `jaz-forge` progress: each finished phase stays on screen as a permanent line with its
+  elapsed time (`  [1/10] generating script (direct): 14.2s`) instead of being wiped; the
+  per-round result line and the final summary add a per-phase breakdown
+  (`(32.8s: script 14.2s, tests 18.0s, checks 0.6s)`). `Iteration.phase_times` holds it.
+- **`jaz-forge pipeline <spec-dir> -o script.py`** (and `jaz.forge.pipeline()`): builds a script
+  in stages from a folder of `00-*.md`, `01-*.md`, ... files: stage 0 runs `generate`, each later
+  stage runs `improve` on the latest passing script. Tests ratchet forward: every stage's tests
+  are kept in their own file (`test_<stem>_01_<name>.py`, ...) and locked for all later stages.
+  Each passing stage is checkpointed with a `state.json` (spec SHA-256, status, iterations,
+  time), `-o` always holds the last passing build, a failing stage stops the run (exit 1), and
+  `--resume` / `--from-stage` / `--checkpoint-dir` / `--history-dir` / `--write-failed` continue
+  from a checkpoint. `improve(tests=...)` now also accepts a `{file name: source}` mapping and
+  `extra_tests_name=`.
+- forge repair targeting: (1) `improve`/`generate` repair from the best-scoring attempt, so a
+  test mistake that only the *latest* attempt showed (e.g. `Path.mkdir()` without `exist_ok`
+  in the new tests) was never seen when the best attempt only had a lint/mypy finding, and
+  only the script was retried until `max_iterations`; the latest attempt is now the base when
+  its only problem is its own tests, and then only the tests are repaired. (2) `repairing
+  tests` no longer runs when every pytest failure was raised inside the script or a locked
+  test file (`NameError` in the script...), nor for smoke/import/script-only lint failures; it
+  still runs for collection errors, assertions or exceptions raised in the tests file, lint
+  findings in it, and when the same failure repeats. (3) The progress label of a repair that
+  rolled back says which attempt it builds on: `repairing tests (after failed pytest, mypy in
+  attempt #2)`.
+- `jaz-forge --max-tokens N` (`generate`, `improve`, `pipeline`): caps how long a model reply may
+  be, default 10000; `0` leaves the provider's own default. Negative or non-numeric values are
+  rejected. The Copilot backend cannot take `max_tokens`, so it is ignored there with a note.
+- `jaz-forge --reasoning-effort {low,medium,high,off}` (`generate`, `improve`, `pipeline`),
+  default `low`: asks reasoning models for that much reasoning. `off` sends no
+  `reasoning_effort` at all (`none` is a real effort value for some OpenAI models, so it is not
+  accepted as a synonym). Models that LiteLLM says do not take the parameter (for example
+  `gpt-4o`) get a note and the request is sent without it, instead of failing. The Copilot
+  backend receives it; `off` sends nothing there either.
+- forge direct mode: when a reply is cut off by the output token limit (`finish_reason="length"`)
+  and holds no usable code, the `NoCodeError` now says the reply was truncated by `max_tokens`
+  (with output and reasoning token counts when reported), and the summary hint suggests raising
+  `--max-tokens` or using `--reasoning-effort low` instead of blaming the model's size. Other
+  finish reasons keep the old message and hint.
+- forge test prompts: the test writers (`write_tests`, `repair_tests`, `improve_tests`) now must take
+  expected values from the spec rather than the script's current output (a test must fail on a
+  spec violation), assert safety invariants (kept/excluded items not deleted, changed or exported
+  into generated cleanup scripts; dry-run/skip/cancel leave files untouched), and use real
+  `tmp_path` directories outside the working directory without monkeypatching away path
+  resolution or error handling. Characterization tests are unchanged.
+- `jaz-forge --review` (`generate`, `improve`, `pipeline`; `review=True` in the API), off by
+  default: once a round passes every automated check, one extra model call audits the script and
+  tests against the spec (the goal for `improve`) for concrete semantic bugs and answers `PASS` or
+  a bulleted list. Findings become a failed `review` check and the next round repairs the tests
+  and the script. At most one review per run (per pipeline stage); on the last round findings are
+  advisory. No review calls without the flag.
+- forge direct mode: a reply that is a refusal in prose (`I'm sorry, but I can't complete that
+  request.`, straight or curly apostrophes, `I cannot ...`, `As an AI ...`) is now a
+  `RefusalError` (a `NoCodeError`) instead of being treated as Python source. The step is retried
+  once with a short neutral clarification (a benign local software-engineering and unit-test task;
+  reply with one ```python block), within the call budget. If the retry refuses too, the error
+  surfaces and the summary hint says the model refused the request. Short unfenced prose with no
+  Python in it is a `NoCodeError`; unfenced Python with syntax errors is unchanged.
+- forge prompts: the safety-test rules and the `--review` prompt use neutral wording ("removes or
+  modifies files", "generated output") instead of "deletes" / "cleanup script", which some local
+  models took as a reason to refuse.
+- forge: a `BadRequestError` (HTTP 400) from the model server no longer ends the run at once.
+  Local servers such as LM Studio can reject a single malformed reply (for example a
+  hallucinated channel marker) with a bare `Error code: 400`. Up to two such rejected steps in a
+  row are recorded as failed iterations ("continuing with the next iteration") and the run goes
+  on; the counter resets after any step that got an answer. A third in a row, or a 400 that
+  clearly cannot succeed on retry (context length exceeded, invalid or unknown model, bad key,
+  content policy), still stops with `llm_error`. The optional `--review` call retries once after
+  a transient 400 and is otherwise skipped as before.
+- `jaz-forge --repl-iterations N`: an alias of the existing `--max-turns N` (REPL turns the agent
+  may take in one model step), on `generate`, `improve` and `pipeline`. Default stays 6; `0` is
+  unlimited; negative or non-numeric values are rejected. Agent mode only (including the agent
+  path of `--mode auto`), no effect in `--mode direct`. Each turn is an LLM call and counts
+  against `--max-calls`. The agent-REPL hint now mentions the flag. The Python API's
+  `max_agent_turns` now rejects values below 1 (use `None` for no cap).
+- `jaz-forge --review [N]` (`generate`, `improve`, `pipeline`): bare `--review` is one spec-review
+  pass as before, `--review N` / `--review=N` allows up to N passes (whole number, at least 1,
+  else exit 2). After a review finds bugs and the repair passes the automated checks again, the
+  next pass reviews the new version, until a review says `PASS` or the passes are used up. Then
+  the run still passes on the automated checks, with a hint that the final version was not
+  reviewed again. A non-numeric word after a bare `--review` stays a positional argument. The
+  Python API takes `review=True` (one pass) or `review=N`; `False` is off.
+- The default of `--max-turns` / `--repl-iterations` (`DEFAULT_MAX_AGENT_TURNS`, and the API's
+  `max_agent_turns`) is 10 (was 6).
+
 ## 0.2.1 — 2026-12-07
 
 ### Added
